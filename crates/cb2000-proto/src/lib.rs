@@ -14,14 +14,15 @@ use cb2000_sdcp::{
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
+use zeroize::Zeroize;
 
 use crate::transport::{TransportError, UsbTransport};
 use crate::types::{
     CaptureEvent, CapturePurpose, CmdDirection, DeviceCapabilities, DuplicateInfo,
     EnrollSampleOutcome, IdentifyOutcome, Opcode, ProtoError, ProtocolVersion, SlotRecord,
     ACCEPT_SAMPLE_RESULT_LEN, CAPTURE_STATUS_LEN, CHECK_DUP_RESULT_LEN, CMD_STATUS_TRAILER_LEN,
-    DEFAULT_ENROLL_STAGES, DEVICE_PARAMS_LEN, IDENTIFY_RESULT_LEN, MAX_SLOTS,
-    SDCP_CONNECT_RESP_LEN, SLOT_ENTRY_V1_LEN, SLOT_ENTRY_V2_LEN,
+    DEFAULT_ENROLL_STAGES, DEVICE_PARAMS_LEN, IDENTIFY_RESULT_LEN, MAX_ENROLL_STAGES, MAX_SLOTS,
+    MIN_ENROLL_STAGES, SDCP_CONNECT_RESP_LEN, SLOT_ENTRY_V1_LEN, SLOT_ENTRY_V2_LEN,
 };
 
 /// Poll interval when waiting for a finger capture completion.
@@ -434,8 +435,11 @@ impl<T: UsbTransport> Cb2000Device<T> {
                 payload[..SDCP_DIGEST_LEN].copy_from_slice(&m_a);
                 payload[SDCP_DIGEST_LEN] = self.partition_id;
                 payload[SDCP_DIGEST_LEN + 1..].copy_from_slice(&self.host_uuid);
-                self.cmd_data_out(Opcode::EnrollCommit, sub_factor, 0, &payload)
-                    .await?;
+                let res = self
+                    .cmd_data_out(Opcode::EnrollCommit, sub_factor, 0, &payload)
+                    .await;
+                payload.zeroize();
+                res?;
             }
         }
 
@@ -562,7 +566,18 @@ impl<T: UsbTransport> Cb2000Device<T> {
         {
             Ok(params) if params.len() >= DEVICE_PARAMS_LEN => {
                 let stages = if params[0] >= 2 {
-                    u32::from(params[0] - 1)
+                    let raw = u32::from(params[0] - 1);
+                    if (MIN_ENROLL_STAGES..=MAX_ENROLL_STAGES).contains(&raw) {
+                        raw
+                    } else {
+                        warn!(
+                            reported_stages = raw,
+                            min = MIN_ENROLL_STAGES,
+                            max = MAX_ENROLL_STAGES,
+                            "GetDeviceParams reported out-of-bounds enroll_stages; falling back to default"
+                        );
+                        DEFAULT_ENROLL_STAGES
+                    }
                 } else {
                     DEFAULT_ENROLL_STAGES
                 };
@@ -791,6 +806,7 @@ mod tests {
         reject_next_enroll_sample: bool,
         finger_up_poll: bool,
         tamper_identify_mac: bool,
+        device_params_stages_byte: u8,
     }
 
     #[derive(Clone)]
@@ -894,6 +910,7 @@ mod tests {
                     reject_next_enroll_sample: false,
                     finger_up_poll: false,
                     tamper_identify_mac,
+                    device_params_stages_byte: 9,
                 }),
             }
         }
@@ -1064,8 +1081,9 @@ mod tests {
                     st.in_queue.push_back(trailer);
                 }
                 0x0D => {
-                    // resp[0] = enroll_stages + 1 (8 stages), resp[1] = max_slots (10)
-                    st.in_queue.push_back(vec![9, MAX_SLOTS as u8]);
+                    // resp[0] = enroll_stages + 1, resp[1] = max_slots (10)
+                    let stages_byte = st.device_params_stages_byte;
+                    st.in_queue.push_back(vec![stages_byte, MAX_SLOTS as u8]);
                     st.in_queue.push_back(ok_status);
                 }
                 0x0E => {
@@ -1264,5 +1282,24 @@ mod tests {
 
         let identify = dev.identify_captured().await.unwrap();
         assert_eq!(identify, IdentifyOutcome::NoMatch);
+    }
+
+    #[tokio::test]
+    async fn out_of_bounds_enroll_stages_falls_back_to_default() {
+        // Spoofed/low stage count (params[0] = 2 -> 1 stage) MUST NOT weaken enrollment quality.
+        let low_mock = MockCb2000::new(false);
+        low_mock.state.lock().unwrap().device_params_stages_byte = 2;
+        let low_dev = Cb2000Device::open(low_mock, &AttestationPolicy::default(), [0x22; 16])
+            .await
+            .unwrap();
+        assert_eq!(low_dev.capabilities().enroll_stages, DEFAULT_ENROLL_STAGES);
+
+        // Excessively high stage count (params[0] = 200 -> 199 stages) MUST fall back to default.
+        let high_mock = MockCb2000::new(false);
+        high_mock.state.lock().unwrap().device_params_stages_byte = 200;
+        let high_dev = Cb2000Device::open(high_mock, &AttestationPolicy::default(), [0x22; 16])
+            .await
+            .unwrap();
+        assert_eq!(high_dev.capabilities().enroll_stages, DEFAULT_ENROLL_STAGES);
     }
 }

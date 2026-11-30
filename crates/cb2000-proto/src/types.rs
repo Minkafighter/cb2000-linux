@@ -27,8 +27,12 @@ pub const DEVICE_PARAMS_LEN: usize = 2;
 pub const CMD_STATUS_TRAILER_LEN: usize = 5;
 
 /// Fallback number of enrollment touches expected by the CB2000 on-chip engine
-/// if `GetDeviceParams` (`0x45 0x0D`) is unavailable.
+/// if `GetDeviceParams` (`0x45 0x0D`) is unavailable or reports an out-of-bounds value.
 pub const DEFAULT_ENROLL_STAGES: u32 = 12;
+/// Minimum acceptable enrollment touch stages reported by `GetDeviceParams`.
+pub const MIN_ENROLL_STAGES: u32 = 4;
+/// Maximum acceptable enrollment touch stages reported by `GetDeviceParams`.
+pub const MAX_ENROLL_STAGES: u32 = 32;
 
 /// Bulk command direction byte (`cmd[0]`).
 #[repr(u8)]

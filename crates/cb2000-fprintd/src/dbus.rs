@@ -4,11 +4,12 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cb2000_proto::transport::NusbTransport;
 use cb2000_proto::types::{
-    CaptureEvent, CapturePurpose, IdentifyOutcome, ProtoError, DEFAULT_ENROLL_STAGES,
+    CaptureEvent, CapturePurpose, IdentifyOutcome, ProtoError, ProtocolVersion,
+    DEFAULT_ENROLL_STAGES,
 };
 use cb2000_proto::{derive_linux_host_uuid, Cb2000Device};
 use cb2000_sdcp::AttestationPolicy;
@@ -21,7 +22,7 @@ use zbus::{interface, Connection, DBusError, ObjectServer, SignalContext};
 
 use crate::fingers::finger_name_to_sub_factor;
 use crate::polkit::{
-    check_polkit, resolve_and_authorize_username, ACTION_ENROLL, ACTION_VERIFY,
+    caller_uid, check_polkit, resolve_and_authorize_username, ACTION_ENROLL, ACTION_VERIFY,
 };
 use crate::rate_limit::VerifyRateLimiter;
 use crate::store::{EnrollmentRecord, EnrollmentStore};
@@ -29,6 +30,10 @@ use crate::store::{EnrollmentRecord, EnrollmentStore};
 pub const BUS_NAME: &str = "net.reactivated.Fprint";
 pub const MANAGER_PATH: &str = "/net/reactivated/Fprint/Manager";
 pub const DEVICE_PATH: &str = "/net/reactivated/Fprint/Device/0";
+
+/// Maximum duration an unprivileged client may hold an idle device claim before
+/// another client can reclaim the device.
+const IDLE_CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Standard `net.reactivated.Fprint.Error.*` D-Bus error hierarchy expected by
 /// KDE, GNOME, `fprintd-*`, and `pam_fprintd.so`.
@@ -62,7 +67,14 @@ impl From<zbus::fdo::Error> for FprintError {
 enum ActiveOp {
     None,
     Verifying,
+    /// Verification task finished naturally (`done=true`); awaiting client `VerifyStop()`
+    /// per the `net.reactivated.Fprint.Device` specification, but considered idle for
+    /// preemption and subsequent operations.
+    VerifyFinished,
     Enrolling,
+    /// Enrollment task finished naturally (`done=true`); awaiting client `EnrollStop()`,
+    /// but considered idle for preemption and subsequent operations.
+    EnrollFinished,
 }
 
 struct ClaimState {
@@ -71,6 +83,56 @@ struct ClaimState {
     op: ActiveOp,
     cancel_flag: Option<Arc<AtomicBool>>,
     task: Option<JoinHandle<()>>,
+    last_activity: Instant,
+}
+
+impl ClaimState {
+    fn is_idle(&self) -> bool {
+        matches!(
+            self.op,
+            ActiveOp::None | ActiveOp::VerifyFinished | ActiveOp::EnrollFinished
+        )
+    }
+
+    fn can_be_preempted(&self, caller_is_root: bool, now: Instant) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+        caller_is_root || now.saturating_duration_since(self.last_activity) >= IDLE_CLAIM_TIMEOUT
+    }
+
+    fn matches_stop_request(&self, expected: Option<ActiveOp>) -> bool {
+        match expected {
+            None => true,
+            Some(ActiveOp::Verifying) => {
+                matches!(self.op, ActiveOp::Verifying | ActiveOp::VerifyFinished)
+            }
+            Some(ActiveOp::Enrolling) => {
+                matches!(self.op, ActiveOp::Enrolling | ActiveOp::EnrollFinished)
+            }
+            Some(other) => self.op == other,
+        }
+    }
+
+    fn finish_task_if_current(
+        &mut self,
+        cancel: &Arc<AtomicBool>,
+        finished_op: ActiveOp,
+        now: Instant,
+    ) -> bool {
+        let matches = self
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|flag| Arc::ptr_eq(flag, cancel));
+        if !matches {
+            return false;
+        }
+        self.op = finished_op;
+        self.cancel_flag = None;
+        self.task = None;
+        self.last_activity = now;
+        true
+    }
 }
 
 /// Shared daemon state protected by async mutexes.
@@ -154,39 +216,71 @@ impl DaemonState {
         let dev = Cb2000Device::open(transport, &policy, self.host_uuid)
             .await
             .map_err(|e| FprintError::Internal(format!("SDCP init failed: {e}")))?;
-        let new_stages = dev.capabilities().enroll_stages;
-        let prev_stages = self.enroll_stages.swap(new_stages, Ordering::SeqCst);
 
-        // Record TOFU pins (Model Cert SHA-256 + per-device pk_d SHA-256) on first verified handshake.
+        // Enforce protocol-downgrade protection and fail-closed TOFU pin persistence.
         if self.tofu_pinning {
+            let observed_proto = match dev.capabilities().protocol {
+                ProtocolVersion::V1 => 1u8,
+                ProtocolVersion::V2 => 2u8,
+            };
             let mut store = self.store.lock().await;
+            if let Some(pinned_proto) = store.pinned_protocol_version() {
+                if pinned_proto == 2 && observed_proto != 2 {
+                    error!(
+                        pinned_proto,
+                        observed_proto,
+                        "Refusing SDCP session: sensor downgraded from pinned Protocol V2 to V1"
+                    );
+                    return Err(FprintError::Internal(
+                        "SDCP protocol version downgrade detected".into(),
+                    ));
+                }
+            }
             if store.pinned_model_cert_sha256().is_none()
                 || store.pinned_device_pubkey_sha256().is_none()
+                || store.pinned_protocol_version().is_none()
             {
-                let cert_sha = dev.attestation().model_cert_sha256;
-                let pk_sha = dev.attestation().device_pubkey_sha256;
-                if let Err(e) = store.set_tofu_pins(cert_sha, pk_sha) {
-                    warn!(error = %e, "Failed to persist TOFU sensor attestation pins");
-                } else {
-                    info!(
-                        cert_sha256 = %hex::encode(cert_sha),
-                        device_pubkey_sha256 = %hex::encode(pk_sha),
-                        "Recorded TOFU attestation pins for sensor Model Cert and device key"
+                let cert_sha = store
+                    .pinned_model_cert_sha256()
+                    .unwrap_or(dev.attestation().model_cert_sha256);
+                let pk_sha = store
+                    .pinned_device_pubkey_sha256()
+                    .unwrap_or(dev.attestation().device_pubkey_sha256);
+                let pinned_proto = store.pinned_protocol_version().unwrap_or(observed_proto);
+                if let Err(e) = store.set_tofu_pins(cert_sha, pk_sha, pinned_proto) {
+                    error!(
+                        error = %e,
+                        "Refusing fail-open SDCP session: failed to persist TOFU attestation pins"
                     );
+                    return Err(FprintError::Internal(
+                        "Failed to persist TOFU sensor attestation pins".into(),
+                    ));
                 }
+                info!(
+                    cert_sha256 = %hex::encode(cert_sha),
+                    device_pubkey_sha256 = %hex::encode(pk_sha),
+                    protocol_version = pinned_proto,
+                    "Recorded TOFU attestation pins for sensor Model Cert, device key, and protocol version"
+                );
             }
         }
 
-        // Sync local binding store with templates actually present on our Linux partition.
+        // Audit drift against on-chip slots non-destructively (EnumerateSlots has no SDCP MAC,
+        // so we never wipe persisted user-to-template bindings from an unauthenticated response).
         if let Ok(owned) = dev.list_owned_slots().await {
             let ids: Vec<[u8; 32]> = owned.iter().map(|s| s.enrollment_id).collect();
-            let mut store = self.store.lock().await;
-            if let Ok(pruned) = store.retain_present_ids(&ids) {
-                if pruned > 0 {
-                    info!(pruned, "Pruned stale local enrollment bindings not present on sensor");
-                }
+            let store = self.store.lock().await;
+            let missing = store.count_missing_from(&ids);
+            if missing > 0 {
+                warn!(
+                    missing,
+                    "Local enrollment bindings reference slot(s) not reported by EnumerateSlots"
+                );
             }
         }
+
+        let new_stages = dev.capabilities().enroll_stages;
+        let prev_stages = self.enroll_stages.swap(new_stages, Ordering::SeqCst);
 
         *guard = Some(dev);
         drop(guard);
@@ -277,9 +371,10 @@ impl FprintDevice {
     }
 
     async fn assert_claimer_idle(&self, sender: &str) -> Result<String, FprintError> {
-        let guard = self.state.claim.lock().await;
-        match guard.as_ref() {
-            Some(c) if c.owner_bus_name == sender && c.op == ActiveOp::None => {
+        let mut guard = self.state.claim.lock().await;
+        match guard.as_mut() {
+            Some(c) if c.owner_bus_name == sender && c.is_idle() => {
+                c.last_activity = Instant::now();
                 Ok(c.username.clone())
             }
             Some(c) if c.owner_bus_name == sender => Err(FprintError::AlreadyInUse(
@@ -310,17 +405,16 @@ impl FprintDevice {
                 }
                 None => return Err(FprintError::ClaimDevice("Device not claimed".into())),
             };
-            if let Some(exp) = expected {
-                if claim.op != exp {
-                    return Err(FprintError::NoActionInProgress(
-                        "No matching operation is currently running".into(),
-                    ));
-                }
+            if !claim.matches_stop_request(expected) {
+                return Err(FprintError::NoActionInProgress(
+                    "No matching operation is currently running".into(),
+                ));
             }
             if let Some(flag) = claim.cancel_flag.take() {
                 flag.store(true, Ordering::SeqCst);
             }
             claim.op = ActiveOp::None;
+            claim.last_activity = Instant::now();
             claim.task.take()
         };
 
@@ -429,11 +523,26 @@ impl FprintDevice {
             .ok_or_else(|| FprintError::PermissionDenied("missing D-Bus sender".into()))?;
         check_polkit(&self.conn, sender, ACTION_ENROLL, true).await?;
         let target_user = resolve_and_authorize_username(&self.conn, sender, username).await?;
+        let is_root = caller_uid(&self.conn, sender).await.unwrap_or(u32::MAX) == 0;
 
         {
-            let guard = self.state.claim.lock().await;
-            if let Some(c) = guard.as_ref() {
-                if c.owner_bus_name != sender.as_str() || c.op != ActiveOp::None {
+            let mut guard = self.state.claim.lock().await;
+            let now = Instant::now();
+            if let Some(c) = guard.as_mut() {
+                if c.owner_bus_name == sender.as_str() {
+                    if !c.is_idle() {
+                        return Err(FprintError::AlreadyInUse(
+                            "Device is currently in use".into(),
+                        ));
+                    }
+                    c.last_activity = now;
+                } else if c.can_be_preempted(is_root, now) {
+                    warn!(
+                        prev_owner = %c.owner_bus_name,
+                        "Reclaiming idle device claim for DeleteEnrolledFingers"
+                    );
+                    *guard = None;
+                } else {
                     return Err(FprintError::AlreadyInUse(
                         "Device is currently in use".into(),
                     ));
@@ -510,21 +619,34 @@ impl FprintDevice {
             .ok_or_else(|| FprintError::PermissionDenied("missing D-Bus sender".into()))?;
         check_polkit(&self.conn, sender, ACTION_VERIFY, false).await?;
         let target_user = resolve_and_authorize_username(&self.conn, sender, username).await?;
+        let is_root = caller_uid(&self.conn, sender).await.unwrap_or(u32::MAX) == 0;
 
         {
-            let guard = self.state.claim.lock().await;
-            if let Some(existing) = guard.as_ref() {
+            let mut guard = self.state.claim.lock().await;
+            let now = Instant::now();
+            if let Some(existing) = guard.as_mut() {
                 if existing.owner_bus_name != sender.as_str() {
-                    return Err(FprintError::AlreadyInUse(
-                        "Device is already claimed by another process".into(),
-                    ));
-                }
-                if existing.username != target_user {
+                    if existing.can_be_preempted(is_root, now) {
+                        warn!(
+                            prev_owner = %existing.owner_bus_name,
+                            new_owner = %sender,
+                            is_root,
+                            "Reclaiming idle device claim"
+                        );
+                        *guard = None;
+                    } else {
+                        return Err(FprintError::AlreadyInUse(
+                            "Device is already claimed by another process".into(),
+                        ));
+                    }
+                } else if existing.username != target_user {
                     return Err(FprintError::AlreadyInUse(
                         "Device is already claimed for a different user".into(),
                     ));
+                } else {
+                    existing.last_activity = now;
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
 
@@ -532,8 +654,17 @@ impl FprintDevice {
         self.state.ensure_device_connected(Some(&self.conn)).await?;
 
         let mut guard = self.state.claim.lock().await;
-        if guard.is_some() {
-            return Err(FprintError::AlreadyInUse("Device already claimed".into()));
+        let now = Instant::now();
+        if let Some(existing) = guard.as_ref() {
+            if !existing.can_be_preempted(is_root, now) {
+                return Err(FprintError::AlreadyInUse("Device already claimed".into()));
+            }
+            warn!(
+                prev_owner = %existing.owner_bus_name,
+                new_owner = %sender,
+                is_root,
+                "Reclaiming idle device claim after reconnect"
+            );
         }
         *guard = Some(ClaimState {
             owner_bus_name: sender.to_string(),
@@ -541,6 +672,7 @@ impl FprintDevice {
             op: ActiveOp::None,
             cancel_flag: None,
             task: None,
+            last_activity: now,
         });
         info!(owner = %sender, user = %target_user, "Device claimed");
         Ok(())
@@ -633,12 +765,13 @@ impl FprintDevice {
                 }
                 None => return Err(FprintError::ClaimDevice("Device not claimed".into())),
             };
-            if claim.op != ActiveOp::None {
+            if !claim.is_idle() {
                 return Err(FprintError::AlreadyInUse(
                     "Another operation is already in progress".into(),
                 ));
             }
             claim.op = ActiveOp::Verifying;
+            claim.last_activity = Instant::now();
             claim.cancel_flag = Some(cancel.clone());
             let task_cancel = cancel.clone();
             claim.task = Some(tokio::spawn(async move {
@@ -693,12 +826,13 @@ impl FprintDevice {
                 }
                 None => return Err(FprintError::ClaimDevice("Device not claimed".into())),
             };
-            if claim.op != ActiveOp::None {
+            if !claim.is_idle() {
                 return Err(FprintError::AlreadyInUse(
                     "Another operation is already in progress".into(),
                 ));
             }
             claim.op = ActiveOp::Enrolling;
+            claim.last_activity = Instant::now();
             claim.cancel_flag = Some(cancel.clone());
             let task_cancel = cancel.clone();
             claim.task = Some(tokio::spawn(async move {
@@ -940,16 +1074,14 @@ async fn run_verify_task(
     }
     .await;
 
-    set_finger_needed(&state, &conn, false).await;
-    set_finger_present(&state, &conn, false).await;
     if !cancel.load(Ordering::SeqCst) {
+        set_finger_needed(&state, &conn, false).await;
+        set_finger_present(&state, &conn, false).await;
         emit_verify_status(&conn, outcome.0, outcome.1).await;
     }
     let mut guard = state.claim.lock().await;
     if let Some(claim) = guard.as_mut() {
-        if claim.op == ActiveOp::Verifying {
-            claim.cancel_flag = None;
-        }
+        claim.finish_task_if_current(&cancel, ActiveOp::VerifyFinished, Instant::now());
     }
 }
 
@@ -1190,17 +1322,15 @@ async fn run_enroll_task(
     }
     .await;
 
-    set_finger_needed(&state, &conn, false).await;
-    set_finger_present(&state, &conn, false).await;
     if !cancel.load(Ordering::SeqCst) {
+        set_finger_needed(&state, &conn, false).await;
+        set_finger_present(&state, &conn, false).await;
         emit_enroll_status(&conn, final_status, true).await;
     }
 
     let mut guard = state.claim.lock().await;
     if let Some(claim) = guard.as_mut() {
-        if claim.op == ActiveOp::Enrolling {
-            claim.cancel_flag = None;
-        }
+        claim.finish_task_if_current(&cancel, ActiveOp::EnrollFinished, Instant::now());
     }
 }
 
@@ -1215,4 +1345,85 @@ pub async fn register_interfaces(
     server.at(MANAGER_PATH, manager).await?;
     server.at(DEVICE_PATH, device).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_claim(op: ActiveOp, cancel_flag: Option<Arc<AtomicBool>>, last_activity: Instant) -> ClaimState {
+        ClaimState {
+            owner_bus_name: ":1.42".into(),
+            username: "alice".into(),
+            op,
+            cancel_flag,
+            task: None,
+            last_activity,
+        }
+    }
+
+    #[test]
+    fn idle_claim_preemption_and_active_protection() {
+        let now = Instant::now();
+
+        // Active verify/enroll MUST NOT be preempted even by root or after timeout.
+        let active_verify = make_claim(ActiveOp::Verifying, None, now - Duration::from_secs(120));
+        assert!(!active_verify.is_idle());
+        assert!(!active_verify.can_be_preempted(false, now));
+        assert!(!active_verify.can_be_preempted(true, now));
+
+        let active_enroll = make_claim(ActiveOp::Enrolling, None, now - Duration::from_secs(120));
+        assert!(!active_enroll.is_idle());
+        assert!(!active_enroll.can_be_preempted(true, now));
+
+        // Fresh idle claim cannot be preempted by unprivileged caller, CAN be preempted by root.
+        let fresh_idle = make_claim(ActiveOp::None, None, now);
+        assert!(fresh_idle.is_idle());
+        assert!(!fresh_idle.can_be_preempted(false, now));
+        assert!(fresh_idle.can_be_preempted(true, now));
+
+        // Expired idle claim CAN be preempted by any caller (prevents unprivileged claim DoS).
+        let stale_idle = make_claim(
+            ActiveOp::VerifyFinished,
+            None,
+            now - IDLE_CLAIM_TIMEOUT - Duration::from_secs(1),
+        );
+        assert!(stale_idle.is_idle());
+        assert!(stale_idle.can_be_preempted(false, now));
+        assert!(stale_idle.can_be_preempted(true, now));
+    }
+
+    #[test]
+    fn finished_ops_accept_stop_and_resist_stale_task_clobbering() {
+        let now = Instant::now();
+        let active_cancel = Arc::new(AtomicBool::new(false));
+        let stale_cancel = Arc::new(AtomicBool::new(true));
+
+        let mut claim = make_claim(ActiveOp::Verifying, Some(active_cancel.clone()), now);
+
+        // Stale task from a prior claim/invocation MUST NOT clobber the active claim.
+        assert!(!claim.finish_task_if_current(&stale_cancel, ActiveOp::VerifyFinished, now));
+        assert_eq!(claim.op, ActiveOp::Verifying);
+        assert!(claim.cancel_flag.is_some());
+
+        // Matching task transitions Verifying -> VerifyFinished, becoming idle while still
+        // allowing spec-compliant VerifyStop() (and rejecting EnrollStop()).
+        assert!(claim.finish_task_if_current(&active_cancel, ActiveOp::VerifyFinished, now));
+        assert_eq!(claim.op, ActiveOp::VerifyFinished);
+        assert!(claim.is_idle());
+        assert!(claim.cancel_flag.is_none());
+        assert!(claim.matches_stop_request(Some(ActiveOp::Verifying)));
+        assert!(!claim.matches_stop_request(Some(ActiveOp::Enrolling)));
+        assert!(claim.matches_stop_request(None));
+
+        // Same invariants for EnrollFinished.
+        let enroll_cancel = Arc::new(AtomicBool::new(false));
+        claim.op = ActiveOp::Enrolling;
+        claim.cancel_flag = Some(enroll_cancel.clone());
+        assert!(claim.finish_task_if_current(&enroll_cancel, ActiveOp::EnrollFinished, now));
+        assert_eq!(claim.op, ActiveOp::EnrollFinished);
+        assert!(claim.is_idle());
+        assert!(claim.matches_stop_request(Some(ActiveOp::Enrolling)));
+        assert!(!claim.matches_stop_request(Some(ActiveOp::Verifying)));
+    }
 }

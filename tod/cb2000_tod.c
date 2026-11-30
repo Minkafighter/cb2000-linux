@@ -60,6 +60,19 @@ static const FpIdEntry cb2000_id_table[] = {
 
 /* --- GUsb transport callbacks invoked from Rust under op_lock --- */
 
+static GCancellable *
+cb2000_ref_usb_cancellable(FpiDeviceCb2000 *self)
+{
+    GCancellable *cancellable = NULL;
+
+    g_mutex_lock(&self->worker_mutex);
+    if (self->usb_cancellable) {
+        cancellable = g_object_ref(self->usb_cancellable);
+    }
+    g_mutex_unlock(&self->worker_mutex);
+    return cancellable;
+}
+
 static int32_t
 cb2000_usb_control_in(
     void *ctx,
@@ -71,6 +84,7 @@ cb2000_usb_control_in(
 {
     FpiDeviceCb2000 *self = FPI_DEVICE_CB2000(ctx);
     GUsbDevice *usb_dev = fpi_device_get_usb_device(FP_DEVICE(self));
+    g_autoptr(GCancellable) cancellable = cb2000_ref_usb_cancellable(self);
     g_autoptr(GError) err = NULL;
     gsize actual = 0;
 
@@ -86,7 +100,7 @@ cb2000_usb_control_in(
             len,
             &actual,
             CB2000_USB_TIMEOUT_MS,
-            self->usb_cancellable,
+            cancellable,
             &err)) {
         if (err && !g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             fp_warn("GUsb control_in(req=0x%02x val=0x%04x) failed: %s",
@@ -114,6 +128,7 @@ cb2000_usb_bulk_out(void *ctx, const uint8_t *buf, size_t len)
 {
     FpiDeviceCb2000 *self = FPI_DEVICE_CB2000(ctx);
     GUsbDevice *usb_dev = fpi_device_get_usb_device(FP_DEVICE(self));
+    g_autoptr(GCancellable) cancellable = cb2000_ref_usb_cancellable(self);
     g_autoptr(GError) err = NULL;
     g_autofree uint8_t *tmp = NULL;
     uint8_t stack_buf[256];
@@ -136,7 +151,7 @@ cb2000_usb_bulk_out(void *ctx, const uint8_t *buf, size_t len)
             len,
             &actual,
             CB2000_USB_TIMEOUT_MS,
-            self->usb_cancellable,
+            cancellable,
             &err)) {
         if (err && !g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             fp_warn("GUsb bulk_out(%zu) failed: %s", len, err->message);
@@ -159,6 +174,7 @@ cb2000_usb_bulk_in(void *ctx, uint8_t *buf, size_t len)
 {
     FpiDeviceCb2000 *self = FPI_DEVICE_CB2000(ctx);
     GUsbDevice *usb_dev = fpi_device_get_usb_device(FP_DEVICE(self));
+    g_autoptr(GCancellable) cancellable = cb2000_ref_usb_cancellable(self);
     g_autoptr(GError) err = NULL;
     gsize actual = 0;
 
@@ -169,7 +185,7 @@ cb2000_usb_bulk_in(void *ctx, uint8_t *buf, size_t len)
             len,
             &actual,
             CB2000_USB_TIMEOUT_MS,
-            self->usb_cancellable,
+            cancellable,
             &err)) {
         if (err && !g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             fp_warn("GUsb bulk_in(%zu) failed: %s", len, err->message);
@@ -449,6 +465,11 @@ cb2000_task_ctx_free(Cb2000TaskCtx *ctx)
     if (!ctx) {
         return;
     }
+    cb2000_zeroize(ctx->id, sizeof(ctx->id));
+    if (ctx->listed_slots && ctx->listed_count > 0) {
+        cb2000_zeroize(ctx->listed_slots, ctx->listed_count * sizeof(Cb2000TodSlot));
+    }
+    g_clear_pointer(&ctx->opened_handle, cb2000_tod_close);
     g_clear_pointer(&ctx->handle_to_close, cb2000_tod_close);
     g_clear_pointer(&ctx->listed_slots, g_free);
     g_clear_object(&ctx->device);
@@ -465,12 +486,14 @@ cb2000_on_task_complete_idle(gpointer user_data)
     if (ctx->thread) {
         g_thread_join(g_steal_pointer(&ctx->thread));
     }
+    g_mutex_lock(&self->worker_mutex);
     g_clear_object(&self->usb_cancellable);
+    g_mutex_unlock(&self->worker_mutex);
 
     switch (ctx->action) {
     case FPI_DEVICE_ACTION_OPEN:
         if (ctx->rc == CB2000_TOD_OK && ctx->opened_handle) {
-            self->handle = ctx->opened_handle;
+            self->handle = g_steal_pointer(&ctx->opened_handle);
             self->caps = ctx->opened_caps;
             fpi_device_set_nr_enroll_stages(device, (gint)self->caps.enroll_stages);
             fpi_device_set_scan_type(device, FP_SCAN_TYPE_PRESS);
@@ -525,9 +548,13 @@ cb2000_on_task_complete_idle(gpointer user_data)
         } else if (ctx->rc == CB2000_TOD_OK) {
             FpPrint *expected = NULL;
             uint8_t expected_id[CB2000_ID_LEN] = { 0 };
+            gboolean matched = FALSE;
             fpi_device_get_verify_data(device, &expected);
-            if (expected && cb2000_print_get_id(expected, expected_id) &&
-                cb2000_tod_ct_eq_id(ctx->id, expected_id)) {
+            if (expected && cb2000_print_get_id(expected, expected_id)) {
+                matched = cb2000_tod_ct_eq_id(ctx->id, expected_id);
+            }
+            cb2000_zeroize(expected_id, sizeof(expected_id));
+            if (matched) {
                 FpPrint *scanned = cb2000_make_floating_print(device, ctx->sub_factor, ctx->id);
                 fpi_device_verify_report(device, FPI_MATCH_SUCCESS, scanned, NULL);
             } else {
@@ -559,22 +586,21 @@ cb2000_on_task_complete_idle(gpointer user_data)
         } else if (ctx->rc == CB2000_TOD_OK) {
             GPtrArray *gallery = NULL;
             FpPrint *matched = NULL;
+            FpPrint *scanned = NULL;
             fpi_device_get_identify_data(device, &gallery);
             for (guint i = 0; gallery && i < gallery->len; i++) {
                 FpPrint *cand = g_ptr_array_index(gallery, i);
                 uint8_t cand_id[CB2000_ID_LEN] = { 0 };
-                if (cb2000_print_get_id(cand, cand_id) &&
-                    cb2000_tod_ct_eq_id(ctx->id, cand_id)) {
+                gboolean is_match = cb2000_print_get_id(cand, cand_id) &&
+                                    cb2000_tod_ct_eq_id(ctx->id, cand_id);
+                cb2000_zeroize(cand_id, sizeof(cand_id));
+                if (is_match) {
                     matched = cand;
                     break;
                 }
             }
-            if (matched) {
-                FpPrint *scanned = cb2000_make_floating_print(device, ctx->sub_factor, ctx->id);
-                fpi_device_identify_report(device, matched, scanned, NULL);
-            } else {
-                fpi_device_identify_report(device, NULL, NULL, NULL);
-            }
+            scanned = cb2000_make_floating_print(device, ctx->sub_factor, ctx->id);
+            fpi_device_identify_report(device, matched, scanned, NULL);
             fpi_device_identify_complete(device, NULL);
         } else if (ctx->rc == CB2000_TOD_ERR_NO_MATCH) {
             fpi_device_identify_report(device, NULL, NULL, NULL);
@@ -714,10 +740,9 @@ cb2000_worker_entry(gpointer user_data)
 static void
 cb2000_spawn_worker(FpiDeviceCb2000 *self, Cb2000TaskCtx *ctx)
 {
+    g_mutex_lock(&self->worker_mutex);
     g_clear_object(&self->usb_cancellable);
     self->usb_cancellable = g_cancellable_new();
-
-    g_mutex_lock(&self->worker_mutex);
     ctx->thread = g_thread_new("cb2000-tod", cb2000_worker_entry, ctx);
     g_mutex_unlock(&self->worker_mutex);
 }
@@ -788,10 +813,13 @@ fpi_device_cb2000_verify(FpDevice *device)
     FpiDeviceCb2000 *self = FPI_DEVICE_CB2000(device);
     FpPrint *expected = NULL;
     uint8_t expected_id[CB2000_ID_LEN] = { 0 };
+    gboolean has_id = FALSE;
     Cb2000TaskCtx *ctx = NULL;
 
     fpi_device_get_verify_data(device, &expected);
-    if (!expected || !cb2000_print_get_id(expected, expected_id)) {
+    has_id = expected && cb2000_print_get_id(expected, expected_id);
+    cb2000_zeroize(expected_id, sizeof(expected_id));
+    if (!has_id) {
         fpi_device_verify_complete(
             device,
             fpi_device_error_new_msg(
@@ -838,6 +866,7 @@ fpi_device_cb2000_delete(FpDevice *device)
 
     fpi_device_get_delete_data(device, &target);
     if (!target || !cb2000_print_get_id(target, id)) {
+        cb2000_zeroize(id, sizeof(id));
         fpi_device_delete_complete(
             device,
             fpi_device_error_new_msg(
@@ -850,6 +879,7 @@ fpi_device_cb2000_delete(FpDevice *device)
     ctx->device = g_object_ref(device);
     ctx->action = FPI_DEVICE_ACTION_DELETE;
     memcpy(ctx->id, id, CB2000_ID_LEN);
+    cb2000_zeroize(id, sizeof(id));
     cb2000_spawn_worker(self, ctx);
 }
 
@@ -868,12 +898,13 @@ static void
 fpi_device_cb2000_cancel(FpDevice *device)
 {
     FpiDeviceCb2000 *self = FPI_DEVICE_CB2000(device);
+    g_autoptr(GCancellable) cancellable = cb2000_ref_usb_cancellable(self);
 
     if (self->handle) {
         cb2000_tod_cancel(self->handle);
     }
-    if (self->usb_cancellable) {
-        g_cancellable_cancel(self->usb_cancellable);
+    if (cancellable) {
+        g_cancellable_cancel(cancellable);
     }
 }
 

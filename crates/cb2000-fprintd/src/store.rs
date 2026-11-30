@@ -18,10 +18,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-pub(crate) const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
+pub(crate) const O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -65,6 +62,9 @@ struct StoreData {
     /// Optional TOFU-pinned SHA-256 hex digest of the sensor's per-device public key (`pk_d`).
     #[serde(default)]
     pinned_device_pubkey_sha256: Option<String>,
+    /// Optional TOFU-pinned CB2000 protocol revision (1 = V1, 2 = V2) to prevent V2->V1 downgrades.
+    #[serde(default)]
+    pinned_protocol_version: Option<u8>,
     records: Vec<EnrollmentRecord>,
 }
 
@@ -129,6 +129,7 @@ impl EnrollmentStore {
                 version: 1,
                 pinned_model_cert_sha256: None,
                 pinned_device_pubkey_sha256: None,
+                pinned_protocol_version: None,
                 records: Vec::new(),
             },
             Err(e) => return Err(e.into()),
@@ -141,6 +142,11 @@ impl EnrollmentStore {
         if let Some(ref hex_str) = data.pinned_device_pubkey_sha256 {
             parse_hex_32(hex_str)
                 .ok_or(StoreError::CorruptedPin("pinned_device_pubkey_sha256"))?;
+        }
+        if let Some(proto) = data.pinned_protocol_version {
+            if !matches!(proto, 1 | 2) {
+                return Err(StoreError::CorruptedPin("pinned_protocol_version"));
+            }
         }
 
         Ok(Self { dir, file, data })
@@ -162,16 +168,26 @@ impl EnrollmentStore {
             .and_then(parse_hex_32)
     }
 
-    /// Persist both TOFU pins (Model Certificate SHA-256 and per-device `pk_d` SHA-256)
+    /// Return the TOFU-pinned CB2000 protocol version (1 or 2, if recorded).
+    pub fn pinned_protocol_version(&self) -> Option<u8> {
+        self.data.pinned_protocol_version
+    }
+
+    /// Persist TOFU pins (Model Certificate SHA-256, per-device `pk_d` SHA-256, and protocol version)
     /// transactionally (in-memory state only updates after durable disk write succeeds).
     pub fn set_tofu_pins(
         &mut self,
         model_cert_sha256: [u8; 32],
         device_pubkey_sha256: [u8; 32],
+        protocol_version: u8,
     ) -> Result<(), StoreError> {
+        if !matches!(protocol_version, 1 | 2) {
+            return Err(StoreError::CorruptedPin("pinned_protocol_version"));
+        }
         let mut next = self.data.clone();
         next.pinned_model_cert_sha256 = Some(hex::encode(model_cert_sha256));
         next.pinned_device_pubkey_sha256 = Some(hex::encode(device_pubkey_sha256));
+        next.pinned_protocol_version = Some(protocol_version);
         self.save_data(&next)?;
         self.data = next;
         Ok(())
@@ -263,20 +279,18 @@ impl EnrollmentStore {
         Ok(removed)
     }
 
-    /// Prune any local records whose `enrollment_id` no longer exists on the sensor.
-    pub fn retain_present_ids(&mut self, present_ids: &[[u8; 32]]) -> Result<usize, StoreError> {
+    /// Count local records whose `enrollment_id` is not present in `present_ids` (non-destructive).
+    ///
+    /// Because `EnumerateSlots` is not authenticated by an SDCP MAC, we never auto-prune
+    /// persisted bindings based on it; callers may log drift for diagnostics only.
+    pub fn count_missing_from(&self, present_ids: &[[u8; 32]]) -> usize {
         let hex_set: std::collections::HashSet<String> =
             present_ids.iter().map(hex::encode).collect();
-        let mut next = self.data.clone();
-        let before = next.records.len();
-        next.records
-            .retain(|r| hex_set.contains(&r.enrollment_id_hex));
-        let removed = before - next.records.len();
-        if removed > 0 {
-            self.save_data(&next)?;
-            self.data = next;
-        }
-        Ok(removed)
+        self.data
+            .records
+            .iter()
+            .filter(|r| !hex_set.contains(&r.enrollment_id_hex))
+            .count()
     }
 
     fn save_data(&self, data: &StoreData) -> Result<(), StoreError> {
@@ -435,9 +449,31 @@ mod tests {
         );
         fs::write(&file, legacy_json).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        let store = EnrollmentStore::open(&tmp).unwrap();
+        let mut store = EnrollmentStore::open(&tmp).unwrap();
         assert_eq!(store.pinned_model_cert_sha256(), Some([0x11u8; 32]));
         assert_eq!(store.pinned_device_pubkey_sha256(), None);
+        assert_eq!(store.pinned_protocol_version(), None);
+
+        // Upgrading TOFU pins persists protocol version cleanly and rejects invalid versions.
+        assert!(matches!(
+            store.set_tofu_pins([0x11u8; 32], [0x22u8; 32], 3),
+            Err(StoreError::CorruptedPin("pinned_protocol_version"))
+        ));
+        store.set_tofu_pins([0x11u8; 32], [0x22u8; 32], 2).unwrap();
+        let reloaded = EnrollmentStore::open(&tmp).unwrap();
+        assert_eq!(reloaded.pinned_device_pubkey_sha256(), Some([0x22u8; 32]));
+        assert_eq!(reloaded.pinned_protocol_version(), Some(2));
+
+        // Corrupted protocol version on disk MUST fail closed.
+        fs::write(
+            &file,
+            r#"{"version":1,"pinned_protocol_version":99,"records":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            EnrollmentStore::open(&tmp),
+            Err(StoreError::CorruptedPin("pinned_protocol_version"))
+        ));
 
         // Corrupted pin hex MUST fail closed.
         fs::write(

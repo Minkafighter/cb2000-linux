@@ -201,10 +201,19 @@ pub struct DeviceAttestation {
 }
 
 /// Ephemeral client state for initiating an SDCP Connect handshake.
+///
+/// `ephemeral_secret` zeroizes itself via `p256`'s `Drop` implementation, and
+/// `Drop` below ensures `host_random` is wiped on all exit paths (success or error).
 pub struct SdcpClientHandshake {
     host_random: [u8; SDCP_DIGEST_LEN],
     ephemeral_secret: EphemeralSecret,
     host_pubkey_uncompressed: [u8; P256_UNCOMPRESSED_LEN],
+}
+
+impl Drop for SdcpClientHandshake {
+    fn drop(&mut self) {
+        self.host_random.zeroize();
+    }
 }
 
 impl SdcpClientHandshake {

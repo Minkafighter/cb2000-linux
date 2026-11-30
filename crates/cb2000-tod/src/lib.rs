@@ -24,16 +24,13 @@ use cb2000_sdcp::{AttestationPolicy, SDCP_DIGEST_LEN};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::runtime::{Builder, Runtime};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 const DEFAULT_TOD_PIN_FILE: &str = "/var/lib/fprint/cb2000-sdcp-pin.json";
 const ENV_TOD_PIN_FILE: &str = "CB2000_TOD_PIN_FILE";
 const ENV_TOD_TRUSTED_CA_DIR: &str = "CB2000_TOD_TRUSTED_CA_DIR";
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW: i32 = 0o400_000;
+const O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
 
 static PIN_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -42,6 +39,14 @@ struct TodPinFile {
     version: u32,
     model_cert_sha256: String,
     device_pubkey_sha256: String,
+    #[serde(default)]
+    protocol_version: Option<u8>,
+}
+
+struct LoadedTodPolicy {
+    policy: AttestationPolicy,
+    pinned_protocol_version: Option<u8>,
+    has_cert_and_key_pins: bool,
 }
 
 fn tod_pin_path() -> PathBuf {
@@ -56,7 +61,7 @@ fn parse_hex_32(hex_str: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-fn load_tod_attestation_policy(pin_path: &Path) -> Result<(AttestationPolicy, bool), String> {
+fn load_tod_attestation_policy(pin_path: &Path) -> Result<LoadedTodPolicy, String> {
     let mut policy = AttestationPolicy::default();
 
     if let Some(ca_dir) = std::env::var_os(ENV_TOD_TRUSTED_CA_DIR).filter(|v| !v.is_empty()) {
@@ -134,11 +139,24 @@ fn load_tod_attestation_policy(pin_path: &Path) -> Result<(AttestationPolicy, bo
                 .ok_or_else(|| "corrupted model_cert_sha256 in TOFU pin file".to_string())?;
             let pk_pin = parse_hex_32(&parsed.device_pubkey_sha256)
                 .ok_or_else(|| "corrupted device_pubkey_sha256 in TOFU pin file".to_string())?;
+            if let Some(proto) = parsed.protocol_version {
+                if !matches!(proto, 1 | 2) {
+                    return Err("corrupted protocol_version in TOFU pin file".to_string());
+                }
+            }
             policy.pinned_model_cert_sha256.push(cert_pin);
             policy.pinned_device_pubkey_sha256.push(pk_pin);
-            Ok((policy, true))
+            Ok(LoadedTodPolicy {
+                policy,
+                pinned_protocol_version: parsed.protocol_version,
+                has_cert_and_key_pins: true,
+            })
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((policy, false)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(LoadedTodPolicy {
+            policy,
+            pinned_protocol_version: None,
+            has_cert_and_key_pins: false,
+        }),
         Err(e) => Err(format!("failed to stat TOFU pin file: {e}")),
     }
 }
@@ -147,7 +165,11 @@ fn save_tod_tofu_pin(
     pin_path: &Path,
     model_cert_sha256: [u8; 32],
     device_pubkey_sha256: [u8; 32],
+    protocol_version: u8,
 ) -> Result<(), String> {
+    if !matches!(protocol_version, 1 | 2) {
+        return Err("invalid protocol_version for TOFU pin".to_string());
+    }
     let parent = pin_path
         .parent()
         .ok_or_else(|| "TOFU pin path has no parent directory".to_string())?;
@@ -155,8 +177,18 @@ fn save_tod_tofu_pin(
         .map_err(|e| format!("failed to read /proc/self metadata: {e}"))?
         .uid();
 
-    let dir_meta = fs::symlink_metadata(parent)
-        .map_err(|e| format!("TOFU pin parent directory unavailable: {e}"))?;
+    let dir_meta = match fs::symlink_metadata(parent) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create TOFU pin parent directory: {e}"))?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("failed to set TOFU pin parent directory permissions: {e}"))?;
+            fs::symlink_metadata(parent)
+                .map_err(|e| format!("failed to stat created TOFU pin parent directory: {e}"))?
+        }
+        Err(e) => return Err(format!("TOFU pin parent directory unavailable: {e}")),
+    };
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Err("TOFU pin parent path is not a safe directory".to_string());
     }
@@ -164,11 +196,17 @@ fn save_tod_tofu_pin(
     if dir_meta.uid() != my_uid || (dir_mode & 0o022) != 0 {
         return Err("TOFU pin parent directory has insecure ownership or permissions".to_string());
     }
+    if let Ok(dst_meta) = fs::symlink_metadata(pin_path) {
+        if dst_meta.file_type().is_symlink() {
+            return Err("refusing to overwrite symlink at TOFU pin path".to_string());
+        }
+    }
 
     let data = TodPinFile {
         version: 1,
         model_cert_sha256: hex::encode(model_cert_sha256),
         device_pubkey_sha256: hex::encode(device_pubkey_sha256),
+        protocol_version: Some(protocol_version),
     };
     let payload = serde_json::to_vec_pretty(&data)
         .map_err(|e| format!("failed to serialize TOFU pin: {e}"))?;
@@ -444,7 +482,7 @@ pub unsafe extern "C" fn cb2000_tod_open(
         };
         let host_uuid = derive_linux_host_uuid();
         let pin_path = tod_pin_path();
-        let (policy, already_pinned) = match load_tod_attestation_policy(&pin_path) {
+        let loaded = match load_tod_attestation_policy(&pin_path) {
             Ok(p) => p,
             Err(e) => {
                 error!(error = %e, pin_file = %pin_path.display(), "cb2000_tod_open attestation policy error");
@@ -452,7 +490,7 @@ pub unsafe extern "C" fn cb2000_tod_open(
             }
         };
 
-        let dev = match rt.block_on(Cb2000Device::open(transport, &policy, host_uuid)) {
+        let dev = match rt.block_on(Cb2000Device::open(transport, &loaded.policy, host_uuid)) {
             Ok(dev) => dev,
             Err(e) => {
                 error!(error = %e, "cb2000_tod_open failed");
@@ -460,20 +498,50 @@ pub unsafe extern "C" fn cb2000_tod_open(
             }
         };
 
-        if !already_pinned {
+        let observed_proto = match dev.capabilities().protocol {
+            ProtocolVersion::V1 => 1u8,
+            ProtocolVersion::V2 => 2u8,
+        };
+        if loaded.pinned_protocol_version == Some(2) && observed_proto != 2 {
+            error!(
+                pin_file = %pin_path.display(),
+                observed_proto,
+                "Refusing SDCP session: sensor downgraded from pinned Protocol V2 to V1"
+            );
+            return CB2000_TOD_ERR_SDCP;
+        }
+
+        if !loaded.has_cert_and_key_pins || loaded.pinned_protocol_version.is_none() {
             let att = dev.attestation();
-            match save_tod_tofu_pin(&pin_path, att.model_cert_sha256, att.device_pubkey_sha256) {
+            let cert_sha = loaded
+                .policy
+                .pinned_model_cert_sha256
+                .first()
+                .copied()
+                .unwrap_or(att.model_cert_sha256);
+            let pk_sha = loaded
+                .policy
+                .pinned_device_pubkey_sha256
+                .first()
+                .copied()
+                .unwrap_or(att.device_pubkey_sha256);
+            let pinned_proto = loaded.pinned_protocol_version.unwrap_or(observed_proto);
+            match save_tod_tofu_pin(&pin_path, cert_sha, pk_sha, pinned_proto) {
                 Ok(()) => info!(
                     pin_file = %pin_path.display(),
-                    cert_sha256 = %hex::encode(att.model_cert_sha256),
-                    device_pubkey_sha256 = %hex::encode(att.device_pubkey_sha256),
+                    cert_sha256 = %hex::encode(cert_sha),
+                    device_pubkey_sha256 = %hex::encode(pk_sha),
+                    protocol_version = pinned_proto,
                     "Recorded TOFU SDCP attestation pins for libfprint TOD"
                 ),
-                Err(e) => warn!(
-                    error = %e,
-                    pin_file = %pin_path.display(),
-                    "Could not persist TOFU SDCP pin file"
-                ),
+                Err(e) => {
+                    error!(
+                        error = %e,
+                        pin_file = %pin_path.display(),
+                        "Refusing fail-open SDCP session: could not persist TOFU pin file"
+                    );
+                    return CB2000_TOD_ERR_SDCP;
+                }
             }
         }
 
@@ -661,9 +729,9 @@ pub unsafe extern "C" fn cb2000_tod_enroll(
         match res {
             Ok(EnrollOutcome::Committed(id)) => {
                 // SAFETY: `out_enrollment_id` was verified non-null and writable for 32 bytes.
-                let out_slice =
-                    unsafe { slice::from_raw_parts_mut(out_enrollment_id, SDCP_DIGEST_LEN) };
-                out_slice.copy_from_slice(&id);
+                unsafe {
+                    ptr::copy_nonoverlapping(id.as_ptr(), out_enrollment_id, SDCP_DIGEST_LEN);
+                }
                 CB2000_TOD_OK
             }
             Ok(EnrollOutcome::Duplicate) => {
@@ -735,13 +803,17 @@ pub unsafe extern "C" fn cb2000_tod_identify(
                 if !out_sub_factor.is_null() {
                     // SAFETY: Verified non-null above.
                     unsafe {
-                        *out_sub_factor = sub_factor;
+                        ptr::write(out_sub_factor, sub_factor);
                     }
                 }
                 // SAFETY: `out_enrollment_id` was verified non-null and writable for 32 bytes.
-                let out_slice =
-                    unsafe { slice::from_raw_parts_mut(out_enrollment_id, SDCP_DIGEST_LEN) };
-                out_slice.copy_from_slice(&enrollment_id);
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        enrollment_id.as_ptr(),
+                        out_enrollment_id,
+                        SDCP_DIGEST_LEN,
+                    );
+                }
                 CB2000_TOD_OK
             }
             Ok(IdentifyOutcome::NoMatch) => {
@@ -752,7 +824,7 @@ pub unsafe extern "C" fn cb2000_tod_identify(
                 if !out_bad_capture_code.is_null() {
                     // SAFETY: Verified non-null above.
                     unsafe {
-                        *out_bad_capture_code = code;
+                        ptr::write(out_bad_capture_code, code);
                     }
                 }
                 h.set_error(format!("bad capture quality (code=0x{code:02x})"));
@@ -794,20 +866,20 @@ pub unsafe extern "C" fn cb2000_tod_list_slots(
         };
 
         let copy_len = owned.len().min(max_slots);
-        if copy_len > 0 {
-            // SAFETY: `out_slots` was checked non-null and writable for `max_slots >= copy_len`.
-            let dst = unsafe { slice::from_raw_parts_mut(out_slots, copy_len) };
-            for (d, s) in dst.iter_mut().zip(owned.iter().take(copy_len)) {
-                *d = Cb2000TodSlot {
-                    slot_index: s.slot_index,
-                    sub_factor: s.sub_factor,
-                    enrollment_id: s.enrollment_id,
-                };
+        for (idx, s) in owned.iter().take(copy_len).enumerate() {
+            let slot = Cb2000TodSlot {
+                slot_index: s.slot_index,
+                sub_factor: s.sub_factor,
+                enrollment_id: s.enrollment_id,
+            };
+            // SAFETY: `out_slots` was checked non-null and writable for `max_slots > idx` elements.
+            unsafe {
+                ptr::write(out_slots.add(idx), slot);
             }
         }
         // SAFETY: `out_count` was checked non-null above.
         unsafe {
-            *out_count = copy_len;
+            ptr::write(out_count, copy_len);
         }
         CB2000_TOD_OK
     })
@@ -895,7 +967,7 @@ pub unsafe extern "C" fn cb2000_tod_clear_storage(
         if !out_deleted.is_null() {
             // SAFETY: `out_deleted` was verified non-null above.
             unsafe {
-                *out_deleted = deleted;
+                ptr::write(out_deleted, deleted);
             }
         }
         CB2000_TOD_OK
@@ -948,9 +1020,10 @@ pub unsafe extern "C" fn cb2000_tod_last_error(
         let bytes = msg.as_bytes();
         let copy_len = bytes.len().min(buf_len - 1);
         // SAFETY: `buf` is writable for `buf_len` bytes and `copy_len < buf_len`.
-        let out = unsafe { slice::from_raw_parts_mut(buf, buf_len) };
-        out[..copy_len].copy_from_slice(&bytes[..copy_len]);
-        out[copy_len] = 0;
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
+            ptr::write(buf.add(copy_len), 0);
+        }
         copy_len
     }))
     .unwrap_or(0)
@@ -972,6 +1045,8 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::VecDeque;
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     struct MockSlot {
         valid: bool,
         sub_factor: u8,
@@ -991,6 +1066,7 @@ mod tests {
         identify_nonce: [u8; 32],
         slots: Vec<MockSlot>,
         poll_count: u8,
+        protocol_v2: bool,
     }
 
     fn test_cert(sk: &SigningKey) -> Vec<u8> {
@@ -1079,6 +1155,7 @@ mod tests {
                 identify_nonce: [0u8; 32],
                 slots,
                 poll_count: 0,
+                protocol_v2: true,
             }
         }
 
@@ -1222,8 +1299,8 @@ mod tests {
                     self.in_queue.push_back(trailer);
                 }
                 0x0D => {
-                    // 3 enroll stages (resp[0] = 4), 10 slots
-                    self.in_queue.push_back(vec![4, MAX_SLOTS as u8]);
+                    // 4 enroll stages (resp[0] = 5), 10 slots
+                    self.in_queue.push_back(vec![5, MAX_SLOTS as u8]);
                     self.in_queue.push_back(ok_status);
                 }
                 0x0E => {
@@ -1259,16 +1336,17 @@ mod tests {
     }
 
     unsafe extern "C" fn mock_control_in(
-        _ctx: *mut c_void,
+        ctx: *mut c_void,
         _req: u8,
         value: u16,
         _index: u16,
         buf: *mut u8,
         len: usize,
     ) -> i32 {
+        let st = unsafe { &*(ctx as *const MockUsbState) };
         let out = unsafe { slice::from_raw_parts_mut(buf, len) };
         out.fill(0);
-        if value == 0x000d && len >= 1 {
+        if value == 0x000d && len >= 1 && st.protocol_v2 {
             out[0] = 0x01; // Protocol V2 enabled
         }
         len.min(8) as i32
@@ -1306,6 +1384,7 @@ mod tests {
 
     #[test]
     fn ffi_roundtrip_open_enroll_list_identify_delete_and_clear() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp_dir = std::env::temp_dir().join(format!("cb2000-tod-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
@@ -1342,76 +1421,94 @@ mod tests {
         assert!(!handle.is_null());
         assert_eq!(caps.protocol_version, 2);
         assert_eq!(caps.partition_id, 1);
-        assert_eq!(caps.enroll_stages, 3);
+        assert_eq!(caps.enroll_stages, 4);
         assert_eq!(caps.max_slots, 10);
 
-        // Enroll right-index-finger (sub_factor=7) across 3 stages
+        // Enroll right-index-finger (sub_factor=7) across 4 stages into an UNINITIALIZED buffer
+        // to verify the FFI writes without assuming prior initialization.
         let mut events: Vec<(u32, u32)> = Vec::new();
-        let mut enrolled_id = [0u8; 32];
+        let mut enrolled_id_uninit = std::mem::MaybeUninit::<[u8; 32]>::uninit();
         let rc = unsafe {
             cb2000_tod_enroll(
                 handle,
                 7,
                 Some(record_progress),
                 (&mut events as *mut Vec<(u32, u32)>).cast(),
-                enrolled_id.as_mut_ptr(),
+                enrolled_id_uninit.as_mut_ptr().cast::<u8>(),
             )
         };
         assert_eq!(rc, CB2000_TOD_OK);
+        let enrolled_id = unsafe { enrolled_id_uninit.assume_init() };
         assert!(events.contains(&(CB2000_TOD_EVENT_STAGE_PASSED, 1)));
         assert!(events.contains(&(CB2000_TOD_EVENT_STAGE_PASSED, 2)));
         assert!(events.contains(&(CB2000_TOD_EVENT_STAGE_PASSED, 3)));
+        assert!(events.contains(&(CB2000_TOD_EVENT_STAGE_PASSED, 4)));
 
-        // List Linux-owned slots (must exclude Windows slot 0)
-        let mut slots = [Cb2000TodSlot {
-            slot_index: 0,
-            sub_factor: 0,
-            enrollment_id: [0u8; 32],
-        }; 10];
-        let mut count = 0usize;
-        let rc = unsafe { cb2000_tod_list_slots(handle, slots.as_mut_ptr(), 10, &mut count) };
+        // List Linux-owned slots (must exclude Windows slot 0) into uninitialized slot memory
+        let mut slots_uninit: [std::mem::MaybeUninit<Cb2000TodSlot>; 10] =
+            [const { std::mem::MaybeUninit::uninit() }; 10];
+        let mut count_uninit = std::mem::MaybeUninit::<usize>::uninit();
+        let rc = unsafe {
+            cb2000_tod_list_slots(
+                handle,
+                slots_uninit.as_mut_ptr().cast::<Cb2000TodSlot>(),
+                10,
+                count_uninit.as_mut_ptr(),
+            )
+        };
         assert_eq!(rc, CB2000_TOD_OK);
+        let count = unsafe { count_uninit.assume_init() };
         assert_eq!(count, 1);
-        assert_eq!(slots[0].slot_index, 1);
-        assert_eq!(slots[0].sub_factor, 7);
+        let slot0 = unsafe { slots_uninit[0].assume_init() };
+        assert_eq!(slot0.slot_index, 1);
+        assert_eq!(slot0.sub_factor, 7);
         assert!(unsafe {
-            cb2000_tod_ct_eq_id(slots[0].enrollment_id.as_ptr(), enrolled_id.as_ptr())
+            cb2000_tod_ct_eq_id(slot0.enrollment_id.as_ptr(), enrolled_id.as_ptr())
         });
 
-        // Identify matches & verifies SDCP MAC
-        let mut matched_sub = 0u8;
-        let mut matched_id = [0u8; 32];
+        // Identify matches & verifies SDCP MAC into uninitialized output buffers
+        let mut matched_sub = std::mem::MaybeUninit::<u8>::uninit();
+        let mut matched_id_uninit = std::mem::MaybeUninit::<[u8; 32]>::uninit();
         let mut bad_code = 0u8;
         let rc = unsafe {
             cb2000_tod_identify(
                 handle,
                 None,
                 ptr::null_mut(),
-                &mut matched_sub,
-                matched_id.as_mut_ptr(),
+                matched_sub.as_mut_ptr(),
+                matched_id_uninit.as_mut_ptr().cast::<u8>(),
                 &mut bad_code,
             )
         };
         assert_eq!(rc, CB2000_TOD_OK);
-        assert_eq!(matched_sub, 7);
+        let matched_id = unsafe { matched_id_uninit.assume_init() };
+        assert_eq!(unsafe { matched_sub.assume_init() }, 7);
         assert!(unsafe { cb2000_tod_ct_eq_id(matched_id.as_ptr(), enrolled_id.as_ptr()) });
 
-        // Deleting a non-existent ID returns NOT_FOUND
+        // Deleting a non-existent ID returns NOT_FOUND and populates last_error into uninit buffer
         let missing_id = [0x99u8; 32];
         let rc = unsafe { cb2000_tod_delete_by_id(handle, missing_id.as_ptr()) };
         assert_eq!(rc, CB2000_TOD_ERR_NOT_FOUND);
+        let mut err_buf = [std::mem::MaybeUninit::<u8>::uninit(); 64];
+        let err_len = unsafe {
+            cb2000_tod_last_error(handle, err_buf.as_mut_ptr().cast::<u8>(), err_buf.len())
+        };
+        assert!(err_len > 0);
+        assert_eq!(unsafe { err_buf[err_len].assume_init() }, 0);
 
         // Deleting our enrolled ID succeeds and identify now returns NO_MATCH
         let rc = unsafe { cb2000_tod_delete_by_id(handle, enrolled_id.as_ptr()) };
         assert_eq!(rc, CB2000_TOD_OK);
 
+        let mut matched_sub2 = 0u8;
+        let mut matched_id2 = [0u8; 32];
         let rc = unsafe {
             cb2000_tod_identify(
                 handle,
                 None,
                 ptr::null_mut(),
-                &mut matched_sub,
-                matched_id.as_mut_ptr(),
+                &mut matched_sub2,
+                matched_id2.as_mut_ptr(),
                 &mut bad_code,
             )
         };
@@ -1459,5 +1556,86 @@ mod tests {
 
         std::env::remove_var(ENV_TOD_PIN_FILE);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn tofu_creates_missing_parent_rejects_v2_downgrade_and_fails_closed_on_save_error() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base_dir = std::env::temp_dir().join(format!("cb2000-tod-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+
+        // 1. Missing parent directory is created (0700) and TOFU pin persisted.
+        let nested_pin = base_dir.join("nested").join("cb2000-sdcp-pin.json");
+        std::env::set_var(ENV_TOD_PIN_FILE, &nested_pin);
+
+        let mut mock = MockUsbState::new();
+        let vtable = Cb2000UsbVtable {
+            control_in: Some(mock_control_in),
+            bulk_out: Some(mock_bulk_out),
+            bulk_in: Some(mock_bulk_in),
+        };
+        let mut handle: *mut Cb2000TodHandle = ptr::null_mut();
+        let mut caps = Cb2000TodCaps {
+            protocol_version: 0,
+            partition_id: 0,
+            supports_finger_up_poll: 0,
+            _reserved: 0,
+            enroll_stages: 0,
+            max_slots: 0,
+        };
+        let rc = unsafe {
+            cb2000_tod_open(
+                &vtable,
+                (&mut mock as *mut MockUsbState).cast(),
+                &mut handle,
+                &mut caps,
+            )
+        };
+        assert_eq!(rc, CB2000_TOD_OK);
+        assert!(nested_pin.exists());
+        assert_eq!(caps.protocol_version, 2);
+        unsafe {
+            cb2000_tod_close(handle);
+        }
+
+        // 2. Downgrading the pinned V2 sensor to V1 MUST fail closed with CB2000_TOD_ERR_SDCP.
+        mock.protocol_v2 = false;
+        let mut downgraded_handle: *mut Cb2000TodHandle = ptr::null_mut();
+        let rc = unsafe {
+            cb2000_tod_open(
+                &vtable,
+                (&mut mock as *mut MockUsbState).cast(),
+                &mut downgraded_handle,
+                &mut caps,
+            )
+        };
+        assert_eq!(rc, CB2000_TOD_ERR_SDCP);
+        assert!(downgraded_handle.is_null());
+
+        // 3. If TOFU pin persistence fails (e.g., symlinked parent directory), cb2000_tod_open
+        // MUST fail closed instead of silently running unpinned.
+        mock.protocol_v2 = true;
+        let real_dir = base_dir.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let link_dir = base_dir.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let unsafe_pin = link_dir.join("cb2000-sdcp-pin.json");
+        std::env::set_var(ENV_TOD_PIN_FILE, &unsafe_pin);
+
+        let mut fail_handle: *mut Cb2000TodHandle = ptr::null_mut();
+        let rc = unsafe {
+            cb2000_tod_open(
+                &vtable,
+                (&mut mock as *mut MockUsbState).cast(),
+                &mut fail_handle,
+                &mut caps,
+            )
+        };
+        assert_eq!(rc, CB2000_TOD_ERR_SDCP);
+        assert!(fail_handle.is_null());
+
+        std::env::remove_var(ENV_TOD_PIN_FILE);
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

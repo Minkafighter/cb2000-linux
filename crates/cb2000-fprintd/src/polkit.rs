@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use zbus::fdo::DBusProxy;
 use zbus::names::UniqueName;
@@ -15,6 +17,9 @@ pub const ACTION_VERIFY: &str = "net.reactivated.fprint.device.verify";
 pub const ACTION_ENROLL: &str = "net.reactivated.fprint.device.enroll";
 pub const ACTION_SET_USERNAME: &str = "net.reactivated.fprint.device.setusername";
 
+const GETENT_TIMEOUT: Duration = Duration::from_secs(2);
+const GETENT_PATHS: &[&str] = &["/usr/bin/getent", "/bin/getent"];
+
 /// Resolve the Unix UID of a D-Bus sender via `org.freedesktop.DBus.GetConnectionUnixUser`.
 pub async fn caller_uid(conn: &Connection, sender: &UniqueName<'_>) -> zbus::fdo::Result<u32> {
     let dbus = DBusProxy::new(conn).await?;
@@ -23,18 +28,30 @@ pub async fn caller_uid(conn: &Connection, sender: &UniqueName<'_>) -> zbus::fdo
 }
 
 /// Resolve a Unix UID to its login username by scanning `/etc/passwd` and falling back
-/// to `getent passwd <uid>` for NSS backends (e.g., `systemd-homed`, SSSD, LDAP).
-pub fn uid_to_username(uid: u32) -> Option<String> {
+/// to `/usr/bin/getent passwd <uid>` on a blocking thread with a bounded timeout for NSS
+/// backends (e.g., `systemd-homed`, SSSD, LDAP).
+pub async fn uid_to_username(uid: u32) -> Option<String> {
     if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
         if let Some(name) = parse_passwd_uid(&passwd, uid) {
             return Some(name);
         }
     }
 
-    let output = Command::new("getent")
-        .args(["passwd", &uid.to_string()])
-        .output()
-        .ok()?;
+    let getent_bin = GETENT_PATHS.iter().copied().find(|p| Path::new(p).is_file())?;
+    let uid_str = uid.to_string();
+    let output = tokio::time::timeout(
+        GETENT_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            Command::new(getent_bin)
+                .args(["passwd", &uid_str])
+                .env_clear()
+                .output()
+        }),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -74,7 +91,7 @@ pub async fn resolve_and_authorize_username(
     requested_username: &str,
 ) -> zbus::fdo::Result<String> {
     let uid = caller_uid(conn, sender).await?;
-    let caller_name = uid_to_username(uid).ok_or_else(|| {
+    let caller_name = uid_to_username(uid).await.ok_or_else(|| {
         zbus::fdo::Error::AuthFailed(format!("could not resolve UID {uid} to username"))
     })?;
 
@@ -137,5 +154,16 @@ pub async fn check_polkit(
         Err(zbus::fdo::Error::AccessDenied(format!(
             "Not authorized for action {action_id}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn uid_to_username_resolves_root_and_handles_missing_uid() {
+        assert_eq!(uid_to_username(0).await.as_deref(), Some("root"));
+        assert!(uid_to_username(u32::MAX - 1).await.is_none());
     }
 }

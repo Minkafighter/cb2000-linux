@@ -244,7 +244,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cb2000-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "cb2000-proto",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "cb2000-fprintd"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "cb2000-proto",
@@ -266,6 +266,7 @@ dependencies = [
  "clap",
  "futures-lite",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "subtle",
@@ -278,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "cb2000-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cb2000-sdcp",
  "der",
@@ -292,11 +293,12 @@ dependencies = [
  "tokio",
  "tracing",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
 name = "cb2000-sdcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "der",
  "hex",
@@ -313,12 +315,13 @@ dependencies = [
 
 [[package]]
 name = "cb2000-tod"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cb2000-proto",
  "cb2000-sdcp",
  "der",
  "hex",
+ "libc",
  "p256",
  "rand_core",
  "serde",
