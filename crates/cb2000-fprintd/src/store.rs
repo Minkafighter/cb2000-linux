@@ -36,6 +36,9 @@ pub enum StoreError {
     #[error("corrupted TOFU pin in enrollment store: {0}")]
     CorruptedPin(&'static str),
 
+    #[error("duplicate or malformed enrollment_id in enrollment store")]
+    DuplicateEnrollmentId,
+
     #[error("store I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -149,6 +152,19 @@ impl EnrollmentStore {
             }
         }
 
+        // Fail closed if persisted enrollment bindings contain invalid usernames,
+        // malformed enrollment IDs, or cross-user/duplicate enrollment_id collisions.
+        let mut seen_ids: Vec<[u8; 32]> = Vec::with_capacity(data.records.len());
+        for rec in &data.records {
+            validate_username(&rec.username)?;
+            let id_bytes =
+                parse_hex_32(&rec.enrollment_id_hex).ok_or(StoreError::DuplicateEnrollmentId)?;
+            if seen_ids.iter().any(|prev| bool::from(prev.ct_eq(&id_bytes))) {
+                return Err(StoreError::DuplicateEnrollmentId);
+            }
+            seen_ids.push(id_bytes);
+        }
+
         Ok(Self { dir, file, data })
     }
 
@@ -205,19 +221,56 @@ impl EnrollmentStore {
             .collect())
     }
 
+    /// Clone all enrollment records belonging to `username` without modifying the store.
+    pub fn records_for_user(&self, username: &str) -> Result<Vec<EnrollmentRecord>, StoreError> {
+        validate_username(username)?;
+        Ok(self
+            .data
+            .records
+            .iter()
+            .filter(|r| r.username == username)
+            .cloned()
+            .collect())
+    }
+
+    /// Clone the enrollment record for `(username, finger_name)` without modifying the store.
+    pub fn record_for_finger(
+        &self,
+        username: &str,
+        finger_name: &str,
+    ) -> Result<Option<EnrollmentRecord>, StoreError> {
+        validate_username(username)?;
+        Ok(self
+            .data
+            .records
+            .iter()
+            .find(|r| r.username == username && r.finger_name == finger_name)
+            .cloned())
+    }
+
     /// Insert or replace an enrollment binding for `(username, finger_name)` transactionally,
     /// returning any previously bound record that was replaced.
+    ///
+    /// Security invariant: Refuses any `enrollment_id_hex` already bound to another user or finger.
     pub fn upsert(
         &mut self,
         record: EnrollmentRecord,
     ) -> Result<Option<EnrollmentRecord>, StoreError> {
         validate_username(&record.username)?;
+        let new_id =
+            parse_hex_32(&record.enrollment_id_hex).ok_or(StoreError::DuplicateEnrollmentId)?;
         let mut next = self.data.clone();
         let replaced = next
             .records
             .iter()
             .position(|r| r.username == record.username && r.finger_name == record.finger_name)
             .map(|idx| next.records.remove(idx));
+        if next.records.iter().any(|r| {
+            parse_hex_32(&r.enrollment_id_hex)
+                .is_some_and(|existing| bool::from(existing.ct_eq(&new_id)))
+        }) {
+            return Err(StoreError::DuplicateEnrollmentId);
+        }
         next.records.push(record);
         self.save_data(&next)?;
         self.data = next;
@@ -492,6 +545,62 @@ mod tests {
         assert!(matches!(
             EnrollmentStore::open(&tmp),
             Err(StoreError::SymlinkRefused(_))
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_duplicate_enrollment_id_across_users_and_on_reload() {
+        let tmp = std::env::temp_dir().join(format!("cb2000-store-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut store = EnrollmentStore::open(&tmp).unwrap();
+
+        let shared_id_hex = hex::encode([0xCCu8; 32]);
+        store
+            .upsert(EnrollmentRecord {
+                username: "alice".into(),
+                finger_name: "right-index-finger".into(),
+                sub_factor: 7,
+                slot_index: Some(1),
+                enrollment_id_hex: shared_id_hex.clone(),
+            })
+            .unwrap();
+
+        // Attempting to bind the same enrollment_id to bob MUST fail closed.
+        assert!(matches!(
+            store.upsert(EnrollmentRecord {
+                username: "bob".into(),
+                finger_name: "right-index-finger".into(),
+                sub_factor: 7,
+                slot_index: Some(2),
+                enrollment_id_hex: shared_id_hex.clone(),
+            }),
+            Err(StoreError::DuplicateEnrollmentId)
+        ));
+
+        // Same enrollment_id on a different finger for alice MUST also fail closed.
+        assert!(matches!(
+            store.upsert(EnrollmentRecord {
+                username: "alice".into(),
+                finger_name: "left-index-finger".into(),
+                sub_factor: 2,
+                slot_index: Some(3),
+                enrollment_id_hex: shared_id_hex.clone(),
+            }),
+            Err(StoreError::DuplicateEnrollmentId)
+        ));
+
+        // Corrupted on-disk JSON containing duplicate enrollment_ids MUST fail closed on open().
+        let file = tmp.join("enrollments.json");
+        let dup_json = format!(
+            r#"{{"version":1,"records":[{{"username":"alice","finger_name":"right-index-finger","sub_factor":7,"slot_index":1,"enrollment_id_hex":"{shared_id_hex}"}},{{"username":"bob","finger_name":"left-thumb","sub_factor":1,"slot_index":2,"enrollment_id_hex":"{shared_id_hex}"}}]}}"#
+        );
+        fs::write(&file, dup_json).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            EnrollmentStore::open(&tmp),
+            Err(StoreError::DuplicateEnrollmentId)
         ));
 
         let _ = fs::remove_dir_all(&tmp);

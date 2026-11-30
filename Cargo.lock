@@ -131,7 +131,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cb2000-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "cb2000-proto",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "cb2000-fprintd"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "cb2000-proto",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "cb2000-proto"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cb2000-sdcp",
  "der",
@@ -176,6 +176,7 @@ dependencies = [
  "p256",
  "sha2",
  "spki",
+ "subtle",
  "thiserror",
  "tokio",
  "tracing",
@@ -185,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "cb2000-sdcp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "der",
  "getrandom",
@@ -202,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "cb2000-tod"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cb2000-proto",
  "cb2000-sdcp",
@@ -219,6 +220,7 @@ dependencies = [
  "tokio",
  "tracing",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

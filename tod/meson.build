@@ -1,5 +1,5 @@
 project('cb2000-libfprint-tod', 'c',
-  version: '0.1.2',
+  version: '0.1.3',
   license: 'MIT',
   default_options: [
     'warning_level=2',

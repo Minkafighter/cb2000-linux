@@ -12,6 +12,7 @@ use cb2000_sdcp::{
     SDCP_DIGEST_LEN,
 };
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 use zeroize::Zeroize;
@@ -185,7 +186,11 @@ impl<T: UsbTransport> Cb2000Device<T> {
         let mut records = Vec::with_capacity(max_slots);
         for idx in 0..max_slots {
             let chunk = &buf[idx * entry_len..(idx + 1) * entry_len];
-            let valid = chunk[0] == 1;
+            let valid = match chunk[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(ProtoError::MalformedData("invalid slot valid flag")),
+            };
             let raw_slot_id = chunk[1];
             let sub_factor = chunk[2];
             let enrollment_id: [u8; SDCP_DIGEST_LEN] = chunk[3..35]
@@ -320,10 +325,12 @@ impl<T: UsbTransport> Cb2000Device<T> {
         let start = Instant::now();
         loop {
             if cancel.load(Ordering::SeqCst) {
+                let _ = self.cancel_capture(purpose).await;
                 return Err(ProtoError::Cancelled);
             }
             if let Some(limit) = max_wait {
                 if start.elapsed() >= limit {
+                    let _ = self.cancel_capture(purpose).await;
                     return Err(ProtoError::CaptureTimeout);
                 }
             }
@@ -369,8 +376,8 @@ impl<T: UsbTransport> Cb2000Device<T> {
 
     /// Process a captured finger sample into the active enrollment template.
     pub async fn enroll_accept_sample(&self) -> Result<EnrollSampleOutcome, ProtoError> {
-        let data = self
-            .cmd_data_in_allow_device_status(
+        let (data, trailer_status, trailer_detail) = self
+            .cmd_data_in_with_status(
                 Opcode::AcceptEnrollSample,
                 CapturePurpose::Enroll as u8,
                 0,
@@ -378,6 +385,13 @@ impl<T: UsbTransport> Cb2000Device<T> {
             )
             .await?;
         let status_code = data[0];
+        if status_code == 0x00 && trailer_status != 0 {
+            return Err(ProtoError::DeviceStatus {
+                opcode: Opcode::AcceptEnrollSample as u8,
+                status: trailer_status,
+                detail: trailer_detail,
+            });
+        }
         let metadata: [u8; 8] = data[1..9]
             .try_into()
             .map_err(|_| ProtoError::MalformedData("accept sample metadata"))?;
@@ -394,25 +408,35 @@ impl<T: UsbTransport> Cb2000Device<T> {
             ProtocolVersion::V2 => self.partition_id,
             ProtocolVersion::V1 => 0,
         };
-        let data = self
-            .cmd_data_in_allow_device_status(
+        let (data, trailer_status, trailer_detail) = self
+            .cmd_data_in_with_status(
                 Opcode::CheckDuplicate,
                 1,
                 param1,
                 CHECK_DUP_RESULT_LEN as u16,
             )
             .await?;
-        if data[0] == 0x00 {
-            let sub_factor = data[1];
-            let enrollment_id: [u8; SDCP_DIGEST_LEN] = data[2..34]
-                .try_into()
-                .map_err(|_| ProtoError::MalformedData("duplicate enrollment_id"))?;
-            Ok(Some(DuplicateInfo {
-                sub_factor,
-                enrollment_id,
-            }))
-        } else {
-            Ok(None)
+        match data[0] {
+            0x00 if trailer_status == 0 => {
+                let sub_factor = data[1];
+                let enrollment_id: [u8; SDCP_DIGEST_LEN] = data[2..34]
+                    .try_into()
+                    .map_err(|_| ProtoError::MalformedData("duplicate enrollment_id"))?;
+                Ok(Some(DuplicateInfo {
+                    sub_factor,
+                    enrollment_id,
+                }))
+            }
+            0x0b => Ok(None),
+            other => Err(ProtoError::DeviceStatus {
+                opcode: Opcode::CheckDuplicate as u8,
+                status: if trailer_status != 0 {
+                    trailer_status
+                } else {
+                    other
+                },
+                detail: trailer_detail,
+            }),
         }
     }
 
@@ -424,6 +448,13 @@ impl<T: UsbTransport> Cb2000Device<T> {
         device_enroll_nonce: &[u8; SDCP_DIGEST_LEN],
     ) -> Result<[u8; SDCP_DIGEST_LEN], ProtoError> {
         let m_a = self.session.compute_enroll_mac(device_enroll_nonce)?;
+        let existing_slots = self.enumerate_slots().await?;
+        if existing_slots
+            .iter()
+            .any(|s| s.valid && bool::from(s.enrollment_id.ct_eq(&m_a)))
+        {
+            return Err(ProtoError::MalformedData("colliding enrollment_id on sensor"));
+        }
 
         match self.capabilities.protocol {
             ProtocolVersion::V1 => {
@@ -461,7 +492,7 @@ impl<T: UsbTransport> Cb2000Device<T> {
             ProtocolVersion::V1 => (0, 1),
         };
         let res = self
-            .cmd_data_in_allow_device_status(
+            .cmd_data_in_with_status(
                 Opcode::IdentifyResult,
                 p0,
                 p1,
@@ -472,9 +503,16 @@ impl<T: UsbTransport> Cb2000Device<T> {
         // Always perform post-identify cleanup regardless of match outcome.
         let _ = self.cmd_no_data(Opcode::IdentifyCleanup, 0, 0).await;
 
-        let data = res?;
+        let (data, trailer_status, trailer_detail) = res?;
         match data[0] {
             0x00 => {
+                if trailer_status != 0 {
+                    return Err(ProtoError::DeviceStatus {
+                        opcode: Opcode::IdentifyResult as u8,
+                        status: trailer_status,
+                        detail: trailer_detail,
+                    });
+                }
                 let sub_factor = data[1];
                 let enrollment_id: [u8; SDCP_DIGEST_LEN] = data[2..34]
                     .try_into()
@@ -684,13 +722,13 @@ impl<T: UsbTransport> Cb2000Device<T> {
         Self::raw_cmd_data_in(&self.transport, opcode, p0, p1, len).await
     }
 
-    async fn cmd_data_in_allow_device_status(
+    async fn cmd_data_in_with_status(
         &self,
         opcode: Opcode,
         p0: u8,
         p1: u8,
         len: u16,
-    ) -> Result<Vec<u8>, ProtoError> {
+    ) -> Result<(Vec<u8>, u8, u32), ProtoError> {
         Self::raw_cmd_data_in_inner(&self.transport, opcode, p0, p1, len, true).await
     }
 
@@ -716,7 +754,9 @@ impl<T: UsbTransport> Cb2000Device<T> {
         p1: u8,
         len: u16,
     ) -> Result<Vec<u8>, ProtoError> {
-        Self::raw_cmd_data_in_inner(transport, opcode, p0, p1, len, false).await
+        let (data, _, _) =
+            Self::raw_cmd_data_in_inner(transport, opcode, p0, p1, len, false).await?;
+        Ok(data)
     }
 
     async fn raw_cmd_data_in_inner(
@@ -726,7 +766,7 @@ impl<T: UsbTransport> Cb2000Device<T> {
         p1: u8,
         len: u16,
         allow_nonzero_status: bool,
-    ) -> Result<Vec<u8>, ProtoError> {
+    ) -> Result<(Vec<u8>, u8, u32), ProtoError> {
         let expected_len = usize::from(len);
         let hdr = build_cmd_header(CmdDirection::DataIn, opcode, p0, p1, 0, len);
         transport.bulk_out(&hdr).await?;
@@ -737,8 +777,9 @@ impl<T: UsbTransport> Cb2000Device<T> {
                 actual: data.len(),
             }));
         }
-        Self::read_and_check_status(transport, opcode, allow_nonzero_status).await?;
-        Ok(data)
+        let (status, detail) =
+            Self::read_and_check_status_raw(transport, opcode, allow_nonzero_status).await?;
+        Ok((data, status, detail))
     }
 
     async fn read_and_check_status(
@@ -746,6 +787,15 @@ impl<T: UsbTransport> Cb2000Device<T> {
         opcode: Opcode,
         allow_nonzero_status: bool,
     ) -> Result<(), ProtoError> {
+        let _ = Self::read_and_check_status_raw(transport, opcode, allow_nonzero_status).await?;
+        Ok(())
+    }
+
+    async fn read_and_check_status_raw(
+        transport: &T,
+        opcode: Opcode,
+        allow_nonzero_status: bool,
+    ) -> Result<(u8, u32), ProtoError> {
         let trailer = transport.bulk_in(CMD_STATUS_TRAILER_LEN).await?;
         if trailer.len() != CMD_STATUS_TRAILER_LEN {
             return Err(ProtoError::Transport(TransportError::ShortTransfer {
@@ -771,7 +821,7 @@ impl<T: UsbTransport> Cb2000Device<T> {
                 });
             }
         }
-        Ok(())
+        Ok((status, detail))
     }
 }
 
@@ -824,6 +874,9 @@ mod tests {
         poll_count: u8,
         status_overrides: VecDeque<u8>,
         reject_next_enroll_sample: bool,
+        accept_sample_zero_with_error_trailer: bool,
+        check_dup_status_byte: u8,
+        corrupt_slot_valid_byte: Option<u8>,
         finger_up_poll: bool,
         tamper_identify_mac: bool,
         device_params_stages_byte: u8,
@@ -923,6 +976,9 @@ mod tests {
                     poll_count: 0,
                     status_overrides: VecDeque::new(),
                     reject_next_enroll_sample: false,
+                    accept_sample_zero_with_error_trailer: false,
+                    check_dup_status_byte: 0x0b,
+                    corrupt_slot_valid_byte: None,
                     finger_up_poll: false,
                     tamper_identify_mac,
                     device_params_stages_byte: 9,
@@ -1033,7 +1089,11 @@ mod tests {
                 }
                 0x08 => {
                     let mut resp = vec![0u8; ACCEPT_SAMPLE_RESULT_LEN];
-                    let trailer = if st.reject_next_enroll_sample {
+                    let trailer = if st.accept_sample_zero_with_error_trailer {
+                        st.accept_sample_zero_with_error_trailer = false;
+                        // Payload claims 0x00, but USB status trailer reports non-zero failure!
+                        nonzero_status
+                    } else if st.reject_next_enroll_sample {
                         st.reject_next_enroll_sample = false;
                         resp[0] = 0x0c;
                         nonzero_status
@@ -1103,7 +1163,12 @@ mod tests {
                 0x0E => {
                     let mut out = Vec::with_capacity(MAX_SLOTS * SLOT_ENTRY_V2_LEN);
                     for (i, s) in st.slots.iter().enumerate() {
-                        out.push(u8::from(s.valid));
+                        let valid_byte = if i == 0 {
+                            st.corrupt_slot_valid_byte.unwrap_or(u8::from(s.valid))
+                        } else {
+                            u8::from(s.valid)
+                        };
+                        out.push(valid_byte);
                         out.push(i as u8);
                         out.push(s.sub_factor);
                         out.extend_from_slice(&s.id);
@@ -1122,7 +1187,7 @@ mod tests {
                     assert_eq!(hdr[2], 1, "CheckDuplicate param0 must be 1 for SDCP mode");
                     assert_eq!(hdr[3], 1, "CheckDuplicate param1 must be Linux partition_id 1");
                     let mut resp = vec![0u8; CHECK_DUP_RESULT_LEN];
-                    resp[0] = 0x0b; // not a duplicate
+                    resp[0] = st.check_dup_status_byte;
                     st.in_queue.push_back(resp);
                     st.in_queue.push_back(nonzero_status);
                 }
@@ -1315,5 +1380,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(high_dev.capabilities().enroll_stages, DEFAULT_ENROLL_STAGES);
+    }
+
+    #[tokio::test]
+    async fn rejects_corrupt_slot_valid_error_trailers_and_reused_enroll_nonce() {
+        // 1. Non-boolean slot.valid byte (e.g., 0x02) MUST fail closed to protect dual-boot slots.
+        let bad_slot_mock = MockCb2000::new(false);
+        bad_slot_mock.state.lock().unwrap().corrupt_slot_valid_byte = Some(2);
+        let open_res = Cb2000Device::open(bad_slot_mock, &AttestationPolicy::default(), [0x22; 16])
+            .await;
+        assert!(matches!(open_res, Err(ProtoError::MalformedData(_))));
+
+        // 2. AcceptEnrollSample with payload[0]==0x00 + non-zero trailer MUST fail closed.
+        let mock = MockCb2000::new(false);
+        mock.state
+            .lock()
+            .unwrap()
+            .accept_sample_zero_with_error_trailer = true;
+        // 3. CheckDuplicate with unexpected error status byte (0xFF != 0x0b) MUST fail closed.
+        mock.state.lock().unwrap().check_dup_status_byte = 0xff;
+        let dev = Cb2000Device::open(mock, &AttestationPolicy::default(), [0x22; 16])
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            dev.enroll_accept_sample().await,
+            Err(ProtoError::DeviceStatus { .. })
+        ));
+        assert!(matches!(
+            dev.check_duplicate().await,
+            Err(ProtoError::DeviceStatus { .. })
+        ));
+
+        // 4. Reusing the same device_enroll_nonce in a second enroll_commit MUST fail closed.
+        let nonce = dev.enroll_begin().await.unwrap();
+        let _ = dev.enroll_commit(7, &nonce).await.unwrap();
+        assert!(matches!(
+            dev.enroll_commit(2, &nonce).await,
+            Err(ProtoError::Sdcp(cb2000_sdcp::SdcpError::WeakOrReusedNonce))
+        ));
     }
 }

@@ -8,6 +8,8 @@
 //! - Automatic zeroization of all secret key material on drop via `zeroize::ZeroizeOnDrop`
 //! - Full ECDSA P-256 attestation verification of the device Claim (`model_cert -> pk_d -> (h_f || pk_f)`)
 
+use std::sync::Mutex;
+
 use der::{Decode, Encode};
 use getrandom::SysRng;
 use hmac::{Hmac, KeyInit, Mac};
@@ -20,14 +22,21 @@ use sha2::{Digest, Sha256};
 use spki::ObjectIdentifier;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use x509_cert::ext::pkix::BasicConstraints;
+use x509_cert::ext::pkix::{BasicConstraints, KeyUsage};
 use x509_cert::Certificate;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroize;
 
 const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const OID_SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 const OID_ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+const OID_SUBJECT_KEY_ID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.14");
+const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+const OID_SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
 const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+const OID_CRL_DIST_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+const OID_CERT_POLICIES: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.32");
+const OID_AUTHORITY_KEY_ID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.35");
+const OID_EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -80,6 +89,9 @@ pub enum SdcpError {
     #[error("SDCP authorized identify MAC verification failed (possible spoofing or replay)")]
     IdentifyMacMismatch,
 
+    #[error("degenerate or reused device nonce rejected")]
+    WeakOrReusedNonce,
+
     #[error("HMAC/KDF internal error")]
     CryptoInternal,
 }
@@ -117,6 +129,9 @@ impl ConnectResponse {
         let device_random: [u8; SDCP_DIGEST_LEN] = rd_slice
             .try_into()
             .map_err(|_| SdcpError::MalformedResponse("device_random must be 32 bytes"))?;
+        if is_degenerate_nonce(&device_random) {
+            return Err(SdcpError::WeakOrReusedNonce);
+        }
 
         let claim_slice = read_u16_prefixed(buf, &mut cursor)
             .ok_or(SdcpError::MalformedResponse("truncated claim"))?;
@@ -401,6 +416,7 @@ impl SdcpClientHandshake {
             master_secret,
             mac_key,
             sym_key,
+            used_enroll_nonces: Mutex::new(Vec::new()),
         };
 
         Ok((session, attestation))
@@ -408,12 +424,27 @@ impl SdcpClientHandshake {
 }
 
 /// Active authenticated SDCP session holding derived session keys.
-/// All keys are zeroized from memory automatically when dropped.
-#[derive(Zeroize, ZeroizeOnDrop)]
+/// All keys and recorded enrollment nonces are zeroized from memory automatically when dropped.
 pub struct SdcpSession {
     master_secret: [u8; SDCP_DIGEST_LEN],
     mac_key: [u8; SDCP_DIGEST_LEN],
     sym_key: [u8; SDCP_DIGEST_LEN],
+    used_enroll_nonces: Mutex<Vec<[u8; SDCP_DIGEST_LEN]>>,
+}
+
+impl Drop for SdcpSession {
+    fn drop(&mut self) {
+        self.master_secret.zeroize();
+        self.mac_key.zeroize();
+        self.sym_key.zeroize();
+        let mut nonces = self
+            .used_enroll_nonces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for nonce in nonces.iter_mut() {
+            nonce.zeroize();
+        }
+    }
 }
 
 impl SdcpSession {
@@ -453,11 +484,29 @@ impl SdcpSession {
 
     /// Compute the SDCP Enrollment Authorization MAC (`m_a`) for `EnrollCommit`:
     /// `HMAC-SHA256(m_k, "enroll\0" || device_enroll_nonce)`.
+    ///
+    /// Rejects degenerate (`0x00*32` / `0xFF*32`) or previously used device enrollment nonces
+    /// within the same SDCP session to prevent deterministic `enrollment_id` collisions.
     pub fn compute_enroll_mac(
         &self,
         device_enroll_nonce: &[u8; SDCP_DIGEST_LEN],
     ) -> Result<[u8; SDCP_DIGEST_LEN], SdcpError> {
-        sdcp_mac(&self.mac_key, b"enroll", &[device_enroll_nonce])
+        if is_degenerate_nonce(device_enroll_nonce) {
+            return Err(SdcpError::WeakOrReusedNonce);
+        }
+        let mut seen = self
+            .used_enroll_nonces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seen
+            .iter()
+            .any(|prev| bool::from(prev.ct_eq(device_enroll_nonce)))
+        {
+            return Err(SdcpError::WeakOrReusedNonce);
+        }
+        let mac = sdcp_mac(&self.mac_key, b"enroll", &[device_enroll_nonce])?;
+        seen.push(*device_enroll_nonce);
+        Ok(mac)
     }
 
     /// Verify an Authorized Identify MAC in constant time:
@@ -486,6 +535,12 @@ impl SdcpSession {
     pub fn has_symmetric_key(&self) -> bool {
         self.sym_key.len() == SDCP_DIGEST_LEN
     }
+}
+
+fn is_degenerate_nonce(bytes: &[u8; SDCP_DIGEST_LEN]) -> bool {
+    let all_zero = bool::from(bytes.ct_eq(&[0x00u8; SDCP_DIGEST_LEN]));
+    let all_ones = bool::from(bytes.ct_eq(&[0xFFu8; SDCP_DIGEST_LEN]));
+    all_zero || all_ones
 }
 
 /// NIST SP 800-108 Counter Mode KBKDF with HMAC-SHA256 as specified by SDCP v1:
@@ -580,6 +635,13 @@ fn der_tlv_total_len(buf: &[u8]) -> Option<usize> {
 }
 
 fn extract_p256_verifying_key_from_cert(cert: &Certificate) -> Result<VerifyingKey, SdcpError> {
+    let validity = cert.tbs_certificate().validity();
+    if validity.not_before.to_unix_duration() > validity.not_after.to_unix_duration() {
+        return Err(SdcpError::InvalidCertificate(
+            "certificate notBefore is after notAfter".into(),
+        ));
+    }
+
     let spki = cert.tbs_certificate().subject_public_key_info();
     if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
         return Err(SdcpError::InvalidCertificate(format!(
@@ -600,21 +662,66 @@ fn extract_p256_verifying_key_from_cert(cert: &Certificate) -> Result<VerifyingK
         )));
     }
 
-    let key_bytes = spki.subject_public_key.raw_bytes();
+    let key_bytes = spki.subject_public_key.as_bytes().ok_or_else(|| {
+        SdcpError::InvalidCertificate("SPKI BIT STRING has non-zero unused bits".into())
+    })?;
     let point = Sec1Point::from_bytes(key_bytes)
         .map_err(|_| SdcpError::InvalidCertificate("model cert SPKI is not SEC1 P-256".into()))?;
     VerifyingKey::from_sec1_point(&point)
         .map_err(|_| SdcpError::InvalidCertificate("model cert SPKI is not on P-256 curve".into()))
 }
 
-fn cert_is_ca(cert: &Certificate) -> bool {
+struct ParsedCertExtensions {
+    is_ca: bool,
+    key_usage: Option<KeyUsage>,
+}
+
+fn validate_cert_extensions(cert: &Certificate) -> Result<ParsedCertExtensions, SdcpError> {
     let Some(exts) = cert.tbs_certificate().extensions() else {
-        return false;
+        return Ok(ParsedCertExtensions {
+            is_ca: false,
+            key_usage: None,
+        });
     };
-    exts.iter().any(|ext| {
-        ext.extn_id == OID_BASIC_CONSTRAINTS
-            && BasicConstraints::from_der(ext.extn_value.as_bytes()).is_ok_and(|bc| bc.ca)
-    })
+
+    let mut is_ca = false;
+    let mut key_usage = None;
+    for (idx, ext) in exts.iter().enumerate() {
+        if exts[..idx].iter().any(|prev| prev.extn_id == ext.extn_id) {
+            return Err(SdcpError::InvalidCertificate(format!(
+                "duplicate X.509 extension OID {}",
+                ext.extn_id
+            )));
+        }
+        if ext.extn_id == OID_BASIC_CONSTRAINTS {
+            let bc = BasicConstraints::from_der(ext.extn_value.as_bytes()).map_err(|_| {
+                SdcpError::InvalidCertificate("malformed BasicConstraints extension".into())
+            })?;
+            is_ca = bc.ca;
+        } else if ext.extn_id == OID_KEY_USAGE {
+            let ku = KeyUsage::from_der(ext.extn_value.as_bytes()).map_err(|_| {
+                SdcpError::InvalidCertificate("malformed KeyUsage extension".into())
+            })?;
+            key_usage = Some(ku);
+        } else if ext.critical
+            && !matches!(
+                ext.extn_id,
+                OID_SUBJECT_KEY_ID
+                    | OID_SUBJECT_ALT_NAME
+                    | OID_CRL_DIST_POINTS
+                    | OID_CERT_POLICIES
+                    | OID_AUTHORITY_KEY_ID
+                    | OID_EXT_KEY_USAGE
+            )
+        {
+            return Err(SdcpError::InvalidCertificate(format!(
+                "unrecognized critical X.509 extension OID {}",
+                ext.extn_id
+            )));
+        }
+    }
+
+    Ok(ParsedCertExtensions { is_ca, key_usage })
 }
 
 fn verify_cert_against_issuers(
@@ -632,12 +739,33 @@ fn verify_cert_against_issuers(
             leaf.signature_algorithm().oid
         )));
     }
+    if leaf.signature_algorithm().parameters.is_some() {
+        return Err(SdcpError::InvalidCertificate(
+            "ecdsa-with-SHA256 signatureAlgorithm must omit parameters".into(),
+        ));
+    }
+
+    let leaf_exts = validate_cert_extensions(leaf)?;
+    if leaf_exts.is_ca {
+        return Err(SdcpError::InvalidCertificate(
+            "leaf model certificate must not be a CA certificate".into(),
+        ));
+    }
+    if let Some(ku) = leaf_exts.key_usage {
+        if !ku.digital_signature() {
+            return Err(SdcpError::InvalidCertificate(
+                "leaf model certificate KeyUsage lacks digitalSignature".into(),
+            ));
+        }
+    }
 
     let tbs_der = leaf
         .tbs_certificate()
         .to_der()
         .map_err(|e| SdcpError::InvalidCertificate(format!("re-encode tbs: {e}")))?;
-    let sig_der = leaf.signature().raw_bytes();
+    let sig_der = leaf.signature().as_bytes().ok_or_else(|| {
+        SdcpError::InvalidCertificate("leaf signature BIT STRING has non-zero unused bits".into())
+    })?;
     let sig = Signature::from_der(sig_der)
         .map_err(|_| SdcpError::InvalidCertificate("leaf cert signature is not DER ECDSA".into()))?;
     let tbs_hash = Sha256::digest(&tbs_der);
@@ -649,7 +777,13 @@ fn verify_cert_against_issuers(
         if issuer.tbs_certificate().subject() != leaf.tbs_certificate().issuer() {
             continue;
         }
-        if !cert_is_ca(&issuer) {
+        let Ok(issuer_exts) = validate_cert_extensions(&issuer) else {
+            continue;
+        };
+        if !issuer_exts.is_ca {
+            continue;
+        }
+        if issuer_exts.key_usage.is_some_and(|ku| !ku.key_cert_sign()) {
             continue;
         }
         let Ok(issuer_vk) = extract_p256_verifying_key_from_cert(&issuer) else {
@@ -691,11 +825,15 @@ mod tests {
         signature: der::asn1::BitString,
     }
 
-    /// Build a minimal valid self-signed DER X.509 v3 certificate containing `model_vk` for tests.
-    fn build_test_x509_der(model_sk: &SigningKey, is_ca: bool) -> Vec<u8> {
-        use der::asn1::{BitString, OctetString};
+    fn build_signed_x509_der(
+        subject_cn: &str,
+        subject_sk: &SigningKey,
+        issuer_cn: &str,
+        issuer_sk: &SigningKey,
+        extensions: Option<Vec<x509_cert::ext::Extension>>,
+    ) -> Vec<u8> {
+        use der::asn1::BitString;
         use spki::{AlgorithmIdentifierOwned, ObjectIdentifier, SubjectPublicKeyInfoOwned};
-        use x509_cert::ext::Extension;
         use x509_cert::name::Name;
         use x509_cert::serial_number::SerialNumber;
         use x509_cert::time::{Time, Validity};
@@ -713,13 +851,14 @@ mod tests {
             parameters: Some(der::Any::encode_from(&secp256r1_oid).unwrap()),
         };
 
-        let pub_bytes = model_sk.verifying_key().to_sec1_point(false);
+        let pub_bytes = subject_sk.verifying_key().to_sec1_point(false);
         let spki = SubjectPublicKeyInfoOwned {
             algorithm: spki_alg,
             subject_public_key: BitString::from_bytes(pub_bytes.as_bytes()).unwrap(),
         };
 
-        let name: Name = "CN=CB2000 Test Model Cert".parse().unwrap();
+        let subject: Name = subject_cn.parse().unwrap();
+        let issuer: Name = issuer_cn.parse().unwrap();
         let validity = Validity::new(
             Time::UtcTime(
                 der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(1_700_000_000))
@@ -730,6 +869,35 @@ mod tests {
                     .unwrap(),
             ),
         );
+
+        let tbs = TestTbsCertificate {
+            version: x509_cert::Version::V3,
+            serial_number: SerialNumber::new(&[1u8]).unwrap(),
+            signature: sig_alg.clone(),
+            issuer,
+            validity,
+            subject,
+            subject_public_key_info: spki,
+            extensions,
+        };
+
+        let tbs_der = tbs.to_der().unwrap();
+        let tbs_hash = Sha256::digest(&tbs_der);
+        let sig: Signature = issuer_sk.sign_prehash(&tbs_hash).unwrap();
+        let sig_der = sig.to_der();
+
+        let cert = TestCertificateDer {
+            tbs_certificate: tbs,
+            signature_algorithm: sig_alg,
+            signature: BitString::from_bytes(sig_der.as_bytes()).unwrap(),
+        };
+        cert.to_der().unwrap()
+    }
+
+    /// Build a minimal valid self-signed DER X.509 v3 certificate containing `model_vk` for tests.
+    fn build_test_x509_der(model_sk: &SigningKey, is_ca: bool) -> Vec<u8> {
+        use der::asn1::OctetString;
+        use x509_cert::ext::Extension;
 
         let extensions = if is_ca {
             let bc = BasicConstraints {
@@ -745,29 +913,13 @@ mod tests {
         } else {
             None
         };
-
-        let tbs = TestTbsCertificate {
-            version: x509_cert::Version::V3,
-            serial_number: SerialNumber::new(&[1u8]).unwrap(),
-            signature: sig_alg.clone(),
-            issuer: name.clone(),
-            validity,
-            subject: name,
-            subject_public_key_info: spki,
+        build_signed_x509_der(
+            "CN=CB2000 Test Model Cert",
+            model_sk,
+            "CN=CB2000 Test Model Cert",
+            model_sk,
             extensions,
-        };
-
-        let tbs_der = tbs.to_der().unwrap();
-        let tbs_hash = Sha256::digest(&tbs_der);
-        let sig: Signature = model_sk.sign_prehash(&tbs_hash).unwrap();
-        let sig_der = sig.to_der();
-
-        let cert = TestCertificateDer {
-            tbs_certificate: tbs,
-            signature_algorithm: sig_alg,
-            signature: BitString::from_bytes(sig_der.as_bytes()).unwrap(),
-        };
-        cert.to_der().unwrap()
+        )
     }
 
     fn simulate_device_connect(
@@ -843,8 +995,56 @@ mod tests {
 
     #[test]
     fn full_sdcp_handshake_enroll_identify_reconnect_roundtrip() {
+        use der::asn1::OctetString;
+        use x509_cert::ext::pkix::KeyUsages;
+        use x509_cert::ext::Extension;
+
+        let ca_sk = SigningKey::generate();
+        let ca_cert_der = build_signed_x509_der(
+            "CN=CB2000 Test Root CA",
+            &ca_sk,
+            "CN=CB2000 Test Root CA",
+            &ca_sk,
+            Some(vec![
+                Extension {
+                    extn_id: OID_BASIC_CONSTRAINTS,
+                    critical: true,
+                    extn_value: OctetString::new(
+                        BasicConstraints {
+                            ca: true,
+                            path_len_constraint: None,
+                        }
+                        .to_der()
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                },
+                Extension {
+                    extn_id: OID_KEY_USAGE,
+                    critical: true,
+                    extn_value: OctetString::new(
+                        KeyUsage(KeyUsages::KeyCertSign.into()).to_der().unwrap(),
+                    )
+                    .unwrap(),
+                },
+            ]),
+        );
+
         let model_sk = SigningKey::generate();
-        let model_cert_der = build_test_x509_der(&model_sk, true);
+        let model_cert_der = build_signed_x509_der(
+            "CN=CB2000 Test Model Cert",
+            &model_sk,
+            "CN=CB2000 Test Root CA",
+            &ca_sk,
+            Some(vec![Extension {
+                extn_id: OID_KEY_USAGE,
+                critical: true,
+                extn_value: OctetString::new(
+                    KeyUsage(KeyUsages::DigitalSignature.into()).to_der().unwrap(),
+                )
+                .unwrap(),
+            }]),
+        );
 
         let hs = SdcpClientHandshake::new().unwrap();
         let req = hs.to_wire_request();
@@ -854,7 +1054,7 @@ mod tests {
         let policy = AttestationPolicy {
             pinned_model_cert_sha256: vec![Sha256::digest(&model_cert_der).into()],
             pinned_device_pubkey_sha256: Vec::new(),
-            trusted_issuer_certs_der: vec![model_cert_der.clone()],
+            trusted_issuer_certs_der: vec![ca_cert_der],
         };
         let (session, att) = hs.complete(&resp, &policy).unwrap();
         assert_eq!(att.firmware_hash, [0xABu8; 32]);
@@ -870,6 +1070,20 @@ mod tests {
         let enroll_mac = session.compute_enroll_mac(&enroll_nonce).unwrap();
         let dev_expected_enroll = sdcp_mac(&dev_mk, b"enroll", &[&enroll_nonce]).unwrap();
         assert_eq!(enroll_mac, dev_expected_enroll);
+
+        // Reused or degenerate device enrollment nonces MUST be rejected
+        assert!(matches!(
+            session.compute_enroll_mac(&enroll_nonce),
+            Err(SdcpError::WeakOrReusedNonce)
+        ));
+        assert!(matches!(
+            session.compute_enroll_mac(&[0x00u8; 32]),
+            Err(SdcpError::WeakOrReusedNonce)
+        ));
+        assert!(matches!(
+            session.compute_enroll_mac(&[0xFFu8; 32]),
+            Err(SdcpError::WeakOrReusedNonce)
+        ));
 
         // Authorized Identify MAC verifies
         let id_nonce = SdcpSession::fresh_nonce().unwrap();
@@ -952,6 +1166,114 @@ mod tests {
         assert!(matches!(
             hs3.complete(&resp3, &ca_policy),
             Err(SdcpError::AttestationPolicyRejected(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_degenerate_device_random_and_invalid_x509_constraints() {
+        use der::asn1::OctetString;
+        use x509_cert::ext::pkix::KeyUsages;
+        use x509_cert::ext::Extension;
+
+        let ca_sk = SigningKey::generate();
+        let model_sk = SigningKey::generate();
+
+        // 1. Degenerate all-zero device_random MUST be rejected at wire parsing.
+        let leaf_ok = build_test_x509_der(&model_sk, false);
+        let hs0 = SdcpClientHandshake::new().unwrap();
+        let (mut wire, _) = simulate_device_connect(&hs0.to_wire_request(), &model_sk, &leaf_ok);
+        wire[2..34].fill(0x00);
+        assert!(matches!(
+            ConnectResponse::from_wire(&wire),
+            Err(SdcpError::WeakOrReusedNonce)
+        ));
+
+        // 2. A leaf model cert with BasicConstraints ca=true MUST be rejected in PKI mode.
+        let ca_cert_der = build_test_x509_der(&ca_sk, true);
+        let hs_ca_leaf = SdcpClientHandshake::new().unwrap();
+        let (resp_ca_leaf_wire, _) =
+            simulate_device_connect(&hs_ca_leaf.to_wire_request(), &ca_sk, &ca_cert_der);
+        let resp_ca_leaf = ConnectResponse::from_wire(&resp_ca_leaf_wire).unwrap();
+        let ca_policy = AttestationPolicy {
+            pinned_model_cert_sha256: Vec::new(),
+            pinned_device_pubkey_sha256: Vec::new(),
+            trusted_issuer_certs_der: vec![ca_cert_der.clone()],
+        };
+        assert!(matches!(
+            hs_ca_leaf.complete(&resp_ca_leaf, &ca_policy),
+            Err(SdcpError::InvalidCertificate(_))
+        ));
+
+        // 3. A CA lacking keyCertSign in KeyUsage MUST be rejected as an issuer.
+        let bad_ca_der = build_signed_x509_der(
+            "CN=Bad CA",
+            &ca_sk,
+            "CN=Bad CA",
+            &ca_sk,
+            Some(vec![
+                Extension {
+                    extn_id: OID_BASIC_CONSTRAINTS,
+                    critical: true,
+                    extn_value: OctetString::new(
+                        BasicConstraints {
+                            ca: true,
+                            path_len_constraint: None,
+                        }
+                        .to_der()
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                },
+                Extension {
+                    extn_id: OID_KEY_USAGE,
+                    critical: true,
+                    extn_value: OctetString::new(
+                        KeyUsage(KeyUsages::DigitalSignature.into()).to_der().unwrap(),
+                    )
+                    .unwrap(),
+                },
+            ]),
+        );
+        let leaf_from_bad_ca = build_signed_x509_der(
+            "CN=Leaf From Bad CA",
+            &model_sk,
+            "CN=Bad CA",
+            &ca_sk,
+            None,
+        );
+        let hs_bad_ca = SdcpClientHandshake::new().unwrap();
+        let (resp_bad_ca_wire, _) =
+            simulate_device_connect(&hs_bad_ca.to_wire_request(), &model_sk, &leaf_from_bad_ca);
+        let resp_bad_ca = ConnectResponse::from_wire(&resp_bad_ca_wire).unwrap();
+        let bad_ca_policy = AttestationPolicy {
+            pinned_model_cert_sha256: Vec::new(),
+            pinned_device_pubkey_sha256: Vec::new(),
+            trusted_issuer_certs_der: vec![bad_ca_der],
+        };
+        assert!(matches!(
+            hs_bad_ca.complete(&resp_bad_ca, &bad_ca_policy),
+            Err(SdcpError::AttestationPolicyRejected(_))
+        ));
+
+        // 4. Unrecognized critical extension on leaf MUST be rejected in PKI mode.
+        let crit_leaf = build_signed_x509_der(
+            "CN=Unknown Crit Leaf",
+            &model_sk,
+            "CN=CB2000 Test Model Cert",
+            &ca_sk,
+            Some(vec![Extension {
+                extn_id: ObjectIdentifier::new_unwrap("1.2.3.4.5.6.7.8.9"),
+                critical: true,
+                extn_value: OctetString::new(vec![0x05, 0x00]).unwrap(),
+            }]),
+        );
+        let hs_crit = SdcpClientHandshake::new().unwrap();
+        let (resp_crit_wire, _) =
+            simulate_device_connect(&hs_crit.to_wire_request(), &model_sk, &crit_leaf);
+        let resp_crit = ConnectResponse::from_wire(&resp_crit_wire).unwrap();
+        assert!(matches!(
+            hs_crit.complete(&resp_crit, &ca_policy),
+            Err(SdcpError::InvalidCertificate(_))
         ));
     }
 }

@@ -75,11 +75,14 @@ enum ActiveOp {
     /// Enrollment task finished naturally (`done=true`); awaiting client `EnrollStop()`,
     /// but considered idle for preemption and subsequent operations.
     EnrollFinished,
+    /// Template deletion in progress on chip + persistent store.
+    Deleting,
 }
 
 struct ClaimState {
     owner_bus_name: String,
     username: String,
+    owner_is_root: bool,
     op: ActiveOp,
     cancel_flag: Option<Arc<AtomicBool>>,
     task: Option<JoinHandle<()>>,
@@ -95,15 +98,18 @@ impl ClaimState {
     }
 
     fn can_be_preempted(&self, caller_is_root: bool, now: Instant) -> bool {
-        if !self.is_idle() {
-            return false;
+        if self.is_idle() {
+            return caller_is_root
+                || now.saturating_duration_since(self.last_activity) >= IDLE_CLAIM_TIMEOUT;
         }
-        caller_is_root || now.saturating_duration_since(self.last_activity) >= IDLE_CLAIM_TIMEOUT
+        // Root (pam_fprintd in sudo/login/Polkit) may preempt an unprivileged active-session
+        // VerifyStart so a background user process cannot starve privileged PAM authentication.
+        caller_is_root && !self.owner_is_root && self.op == ActiveOp::Verifying
     }
 
     fn matches_stop_request(&self, expected: Option<ActiveOp>) -> bool {
         match expected {
-            None => true,
+            None => self.op != ActiveOp::Deleting,
             Some(ActiveOp::Verifying) => {
                 matches!(self.op, ActiveOp::Verifying | ActiveOp::VerifyFinished)
             }
@@ -370,10 +376,11 @@ impl FprintDevice {
         }
     }
 
-    async fn assert_claimer_idle(&self, sender: &str) -> Result<String, FprintError> {
+    async fn acquire_claimed_delete_lease(&self, sender: &str) -> Result<String, FprintError> {
         let mut guard = self.state.claim.lock().await;
         match guard.as_mut() {
             Some(c) if c.owner_bus_name == sender && c.is_idle() => {
+                c.op = ActiveOp::Deleting;
                 c.last_activity = Instant::now();
                 Ok(c.username.clone())
             }
@@ -386,6 +393,28 @@ impl FprintDevice {
             None => Err(FprintError::ClaimDevice(
                 "Client must call Claim() before using the device".into(),
             )),
+        }
+    }
+
+    async fn release_delete_lease(&self, sender: &str, created_temp_claim: bool) {
+        let mut guard = self.state.claim.lock().await;
+        if let Some(c) = guard.as_mut() {
+            if c.owner_bus_name == sender && c.op == ActiveOp::Deleting {
+                if created_temp_claim {
+                    *guard = None;
+                } else {
+                    c.op = ActiveOp::None;
+                    c.last_activity = Instant::now();
+                }
+            }
+        }
+    }
+
+    async fn finish_preempted_task(&self, task: Option<JoinHandle<()>>) {
+        set_finger_needed(&self.state, &self.conn, false).await;
+        set_finger_present(&self.state, &self.conn, false).await;
+        if let Some(handle) = task {
+            let _ = handle.await;
         }
     }
 
@@ -426,28 +455,35 @@ impl FprintDevice {
         Ok(())
     }
 
-    async fn delete_records_on_chip_and_store(
+    async fn delete_records_on_chip(
         &self,
-        records: Vec<EnrollmentRecord>,
+        records: &[EnrollmentRecord],
     ) -> Result<(), FprintError> {
         if records.is_empty() {
             return Ok(());
         }
         self.state.ensure_device_connected(Some(&self.conn)).await?;
-        let guard = self.state.device.lock().await;
+        let mut guard = self.state.device.lock().await;
         let Some(dev) = guard.as_ref() else {
             return Err(FprintError::Internal("device disconnected".into()));
         };
-        let owned = dev
-            .list_owned_slots()
-            .await
-            .map_err(|e| FprintError::Internal(format!("enumerate slots failed: {e}")))?;
+        let owned = match dev.list_owned_slots().await {
+            Ok(slots) => slots,
+            Err(e) => {
+                *guard = None;
+                return Err(FprintError::Internal(format!("enumerate slots failed: {e}")));
+            }
+        };
 
-        for rec in &records {
+        for rec in records {
             for slot in &owned {
                 if hex::encode(slot.enrollment_id) == rec.enrollment_id_hex {
                     if let Err(e) = dev.delete_owned_slot(slot.slot_index).await {
-                        warn!(slot = slot.slot_index, error = %e, "Failed to delete slot from chip");
+                        *guard = None;
+                        return Err(FprintError::Internal(format!(
+                            "failed to delete sensor slot {}: {e}",
+                            slot.slot_index
+                        )));
                     }
                 }
             }
@@ -494,13 +530,6 @@ impl FprintDevice {
         check_polkit(&self.conn, sender, ACTION_VERIFY, false).await?;
         let target_user = resolve_and_authorize_username(&self.conn, sender, username).await?;
 
-        // Sync with hardware only if no capture is currently holding the device lock,
-        // avoiding a 60s stall if another client is mid-verify/enroll.
-        let device_idle = self.state.device.try_lock().is_ok();
-        if device_idle {
-            let _ = self.state.ensure_device_connected(Some(&self.conn)).await;
-        }
-
         let store = self.state.store.lock().await;
         let fingers = store
             .list_fingers(&target_user)
@@ -525,38 +554,76 @@ impl FprintDevice {
         let target_user = resolve_and_authorize_username(&self.conn, sender, username).await?;
         let is_root = caller_uid(&self.conn, sender).await.unwrap_or(u32::MAX) == 0;
 
-        {
-            let mut guard = self.state.claim.lock().await;
-            let now = Instant::now();
-            if let Some(c) = guard.as_mut() {
-                if c.owner_bus_name == sender.as_str() {
-                    if !c.is_idle() {
+        let created_temp_claim = loop {
+            let preempted_task = {
+                let mut guard = self.state.claim.lock().await;
+                let now = Instant::now();
+                match guard.as_mut() {
+                    Some(c) if c.owner_bus_name == sender.as_str() => {
+                        if !c.is_idle() {
+                            return Err(FprintError::AlreadyInUse(
+                                "Device is currently in use".into(),
+                            ));
+                        }
+                        c.op = ActiveOp::Deleting;
+                        c.last_activity = now;
+                        break false;
+                    }
+                    Some(c) if c.can_be_preempted(is_root, now) => {
+                        warn!(
+                            prev_owner = %c.owner_bus_name,
+                            "Preempting device claim for DeleteEnrolledFingers"
+                        );
+                        let mut prev = match guard.take() {
+                            Some(p) => p,
+                            None => continue,
+                        };
+                        if let Some(flag) = prev.cancel_flag.take() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        prev.task.take()
+                    }
+                    Some(_) => {
                         return Err(FprintError::AlreadyInUse(
                             "Device is currently in use".into(),
                         ));
                     }
-                    c.last_activity = now;
-                } else if c.can_be_preempted(is_root, now) {
-                    warn!(
-                        prev_owner = %c.owner_bus_name,
-                        "Reclaiming idle device claim for DeleteEnrolledFingers"
-                    );
-                    *guard = None;
-                } else {
-                    return Err(FprintError::AlreadyInUse(
-                        "Device is currently in use".into(),
-                    ));
+                    None => {
+                        *guard = Some(ClaimState {
+                            owner_bus_name: sender.to_string(),
+                            username: target_user.clone(),
+                            owner_is_root: is_root,
+                            op: ActiveOp::Deleting,
+                            cancel_flag: None,
+                            task: None,
+                            last_activity: now,
+                        });
+                        break true;
+                    }
                 }
-            }
-        }
+            };
+            self.finish_preempted_task(preempted_task).await;
+        };
 
-        let removed = {
+        let result = async {
+            let records = {
+                let store = self.state.store.lock().await;
+                store
+                    .records_for_user(&target_user)
+                    .map_err(|e| FprintError::Internal(e.to_string()))?
+            };
+            self.delete_records_on_chip(&records).await?;
             let mut store = self.state.store.lock().await;
             store
                 .remove_user(&target_user)
-                .map_err(|e| FprintError::Internal(e.to_string()))?
-        };
-        self.delete_records_on_chip_and_store(removed).await
+                .map_err(|e| FprintError::Internal(e.to_string()))?;
+            Ok(())
+        }
+        .await;
+
+        self.release_delete_lease(sender.as_str(), created_temp_claim)
+            .await;
+        result
     }
 
     async fn delete_enrolled_fingers2(
@@ -567,15 +634,26 @@ impl FprintDevice {
             .sender()
             .ok_or_else(|| FprintError::PermissionDenied("missing D-Bus sender".into()))?;
         check_polkit(&self.conn, sender, ACTION_ENROLL, true).await?;
-        let username = self.assert_claimer_idle(sender.as_str()).await?;
+        let username = self.acquire_claimed_delete_lease(sender.as_str()).await?;
 
-        let removed = {
+        let result = async {
+            let records = {
+                let store = self.state.store.lock().await;
+                store
+                    .records_for_user(&username)
+                    .map_err(|e| FprintError::Internal(e.to_string()))?
+            };
+            self.delete_records_on_chip(&records).await?;
             let mut store = self.state.store.lock().await;
             store
                 .remove_user(&username)
-                .map_err(|e| FprintError::Internal(e.to_string()))?
-        };
-        self.delete_records_on_chip_and_store(removed).await
+                .map_err(|e| FprintError::Internal(e.to_string()))?;
+            Ok(())
+        }
+        .await;
+
+        self.release_delete_lease(sender.as_str(), false).await;
+        result
     }
 
     async fn delete_enrolled_finger(
@@ -587,26 +665,36 @@ impl FprintDevice {
             .sender()
             .ok_or_else(|| FprintError::PermissionDenied("missing D-Bus sender".into()))?;
         check_polkit(&self.conn, sender, ACTION_ENROLL, true).await?;
-        let username = self.assert_claimer_idle(sender.as_str()).await?;
-
         if finger_name_to_sub_factor(finger_name).is_none() {
             return Err(FprintError::InvalidFingername(format!(
                 "Invalid finger name: {finger_name}"
             )));
         }
+        let username = self.acquire_claimed_delete_lease(sender.as_str()).await?;
 
-        let removed = {
+        let result = async {
+            let record = {
+                let store = self.state.store.lock().await;
+                store
+                    .record_for_finger(&username, finger_name)
+                    .map_err(|e| FprintError::Internal(e.to_string()))?
+            };
+            let Some(rec) = record else {
+                return Err(FprintError::NoEnrolledPrints(format!(
+                    "Finger {finger_name} is not enrolled for user {username}"
+                )));
+            };
+            self.delete_records_on_chip(&[rec]).await?;
             let mut store = self.state.store.lock().await;
-            store
+            let _ = store
                 .remove_finger(&username, finger_name)
-                .map_err(|e| FprintError::Internal(e.to_string()))?
-        };
-        match removed {
-            Some(rec) => self.delete_records_on_chip_and_store(vec![rec]).await,
-            None => Err(FprintError::NoEnrolledPrints(format!(
-                "Finger {finger_name} is not enrolled for user {username}"
-            ))),
+                .map_err(|e| FprintError::Internal(e.to_string()))?;
+            Ok(())
         }
+        .await;
+
+        self.release_delete_lease(sender.as_str(), false).await;
+        result
     }
 
     async fn claim(
@@ -621,7 +709,7 @@ impl FprintDevice {
         let target_user = resolve_and_authorize_username(&self.conn, sender, username).await?;
         let is_root = caller_uid(&self.conn, sender).await.unwrap_or(u32::MAX) == 0;
 
-        {
+        let preempted_before_connect = {
             let mut guard = self.state.claim.lock().await;
             let now = Instant::now();
             if let Some(existing) = guard.as_mut() {
@@ -631,9 +719,20 @@ impl FprintDevice {
                             prev_owner = %existing.owner_bus_name,
                             new_owner = %sender,
                             is_root,
-                            "Reclaiming idle device claim"
+                            "Preempting device claim"
                         );
-                        *guard = None;
+                        let mut prev = match guard.take() {
+                            Some(p) => p,
+                            None => {
+                                return Err(FprintError::AlreadyInUse(
+                                    "Device claim state changed".into(),
+                                ))
+                            }
+                        };
+                        if let Some(flag) = prev.cancel_flag.take() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        prev.task.take()
                     } else {
                         return Err(FprintError::AlreadyInUse(
                             "Device is already claimed by another process".into(),
@@ -647,35 +746,74 @@ impl FprintDevice {
                     existing.last_activity = now;
                     return Ok(());
                 }
+            } else {
+                None
             }
+        };
+        if preempted_before_connect.is_some() {
+            self.finish_preempted_task(preempted_before_connect).await;
         }
 
         // Establish / validate SDCP session before confirming the claim.
         self.state.ensure_device_connected(Some(&self.conn)).await?;
 
-        let mut guard = self.state.claim.lock().await;
-        let now = Instant::now();
-        if let Some(existing) = guard.as_ref() {
-            if !existing.can_be_preempted(is_root, now) {
-                return Err(FprintError::AlreadyInUse("Device already claimed".into()));
-            }
-            warn!(
-                prev_owner = %existing.owner_bus_name,
-                new_owner = %sender,
-                is_root,
-                "Reclaiming idle device claim after reconnect"
-            );
+        // Re-verify the caller is still connected to the bus after async USB/SDCP I/O
+        // so a peer that disconnected mid-handshake cannot leave behind a zombie claim.
+        let current_uid = caller_uid(&self.conn, sender)
+            .await
+            .map_err(|_| FprintError::ClaimDevice("Caller disconnected during Claim".into()))?;
+        let is_root = current_uid == 0;
+
+        loop {
+            let preempted_after_connect = {
+                let mut guard = self.state.claim.lock().await;
+                let now = Instant::now();
+                match guard.as_mut() {
+                    Some(existing) if existing.owner_bus_name == sender.as_str() => {
+                        if existing.username != target_user {
+                            return Err(FprintError::AlreadyInUse(
+                                "Device is already claimed for a different user".into(),
+                            ));
+                        }
+                        existing.last_activity = now;
+                        return Ok(());
+                    }
+                    Some(existing) if existing.can_be_preempted(is_root, now) => {
+                        warn!(
+                            prev_owner = %existing.owner_bus_name,
+                            new_owner = %sender,
+                            is_root,
+                            "Preempting device claim after reconnect"
+                        );
+                        let mut prev = match guard.take() {
+                            Some(p) => p,
+                            None => continue,
+                        };
+                        if let Some(flag) = prev.cancel_flag.take() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        prev.task.take()
+                    }
+                    Some(_) => {
+                        return Err(FprintError::AlreadyInUse("Device already claimed".into()));
+                    }
+                    None => {
+                        *guard = Some(ClaimState {
+                            owner_bus_name: sender.to_string(),
+                            username: target_user.clone(),
+                            owner_is_root: is_root,
+                            op: ActiveOp::None,
+                            cancel_flag: None,
+                            task: None,
+                            last_activity: now,
+                        });
+                        info!(owner = %sender, user = %target_user, "Device claimed");
+                        return Ok(());
+                    }
+                }
+            };
+            self.finish_preempted_task(preempted_after_connect).await;
         }
-        *guard = Some(ClaimState {
-            owner_bus_name: sender.to_string(),
-            username: target_user.clone(),
-            op: ActiveOp::None,
-            cancel_flag: None,
-            task: None,
-            last_activity: now,
-        });
-        info!(owner = %sender, user = %target_user, "Device claimed");
-        Ok(())
     }
 
     async fn release(&self, #[zbus(header)] hdr: Header<'_>) -> Result<(), FprintError> {
@@ -757,10 +895,10 @@ impl FprintDevice {
         {
             let mut guard = self.state.claim.lock().await;
             let claim = match guard.as_mut() {
-                Some(c) if c.owner_bus_name == sender.as_str() => c,
+                Some(c) if c.owner_bus_name == sender.as_str() && c.username == username => c,
                 Some(_) => {
                     return Err(FprintError::AlreadyInUse(
-                        "Device is claimed by another client".into(),
+                        "Device claim changed before VerifyStart".into(),
                     ))
                 }
                 None => return Err(FprintError::ClaimDevice("Device not claimed".into())),
@@ -818,10 +956,10 @@ impl FprintDevice {
         {
             let mut guard = self.state.claim.lock().await;
             let claim = match guard.as_mut() {
-                Some(c) if c.owner_bus_name == sender.as_str() => c,
+                Some(c) if c.owner_bus_name == sender.as_str() && c.username == username => c,
                 Some(_) => {
                     return Err(FprintError::AlreadyInUse(
-                        "Device is claimed by another client".into(),
+                        "Device claim changed before EnrollStart".into(),
                     ))
                 }
                 None => return Err(FprintError::ClaimDevice("Device not claimed".into())),
@@ -999,6 +1137,7 @@ async fn run_verify_task(
                 Err(ProtoError::CaptureTimeout) => return ("verify-no-match", true),
                 Err(e) => {
                     error!(error = %e, "Hardware error during verify capture");
+                    *state.device.lock().await = None;
                     return ("verify-disconnected", true);
                 }
             }
@@ -1067,6 +1206,7 @@ async fn run_verify_task(
                 }
                 Err(e) => {
                     error!(error = %e, "Identify command failed");
+                    *state.device.lock().await = None;
                     return ("verify-disconnected", true);
                 }
             }
@@ -1096,7 +1236,7 @@ async fn run_enroll_task(
     let final_status = async {
         // Check available capacity on chip before starting.
         {
-            let guard = state.device.lock().await;
+            let mut guard = state.device.lock().await;
             let Some(dev) = guard.as_ref() else {
                 return "enroll-disconnected";
             };
@@ -1109,13 +1249,14 @@ async fn run_enroll_task(
                 }
                 Err(e) => {
                     error!(error = %e, "Failed to check slot capacity");
+                    *guard = None;
                     return "enroll-disconnected";
                 }
             }
         }
 
         let enroll_nonce = {
-            let guard = state.device.lock().await;
+            let mut guard = state.device.lock().await;
             let Some(dev) = guard.as_ref() else {
                 return "enroll-disconnected";
             };
@@ -1124,6 +1265,7 @@ async fn run_enroll_task(
                 Err(ProtoError::SlotsFull(_)) => return "enroll-data-full",
                 Err(e) => {
                     error!(error = %e, "EnrollBegin failed");
+                    *guard = None;
                     return "enroll-failed";
                 }
             }
@@ -1159,6 +1301,7 @@ async fn run_enroll_task(
                 Err(ProtoError::CaptureTimeout) => return "enroll-failed",
                 Err(e) => {
                     error!(error = %e, "Capture failed during enroll");
+                    *state.device.lock().await = None;
                     return "enroll-disconnected";
                 }
             }
@@ -1190,6 +1333,7 @@ async fn run_enroll_task(
                 Err(e) => {
                     set_finger_present(&state, &conn, false).await;
                     error!(error = %e, "AcceptEnrollSample failed");
+                    *state.device.lock().await = None;
                     return "enroll-failed";
                 }
             };
@@ -1216,6 +1360,7 @@ async fn run_enroll_task(
                     }
                     Err(e) => {
                         error!(error = %e, "Waiting for finger lift failed during enroll");
+                        *state.device.lock().await = None;
                         return "enroll-disconnected";
                     }
                 }
@@ -1226,7 +1371,7 @@ async fn run_enroll_task(
 
         // Check for duplicate before committing (fail closed on I/O or protocol error).
         {
-            let guard = state.device.lock().await;
+            let mut guard = state.device.lock().await;
             let Some(dev) = guard.as_ref() else {
                 return "enroll-disconnected";
             };
@@ -1235,6 +1380,7 @@ async fn run_enroll_task(
                 Ok(None) => {}
                 Err(e) => {
                     error!(error = %e, "CheckDuplicate failed; aborting enrollment");
+                    *guard = None;
                     return "enroll-failed";
                 }
             }
@@ -1242,7 +1388,7 @@ async fn run_enroll_task(
 
         // Commit enrollment with SDCP Enroll Authorization MAC.
         let enrollment_id = {
-            let guard = state.device.lock().await;
+            let mut guard = state.device.lock().await;
             let Some(dev) = guard.as_ref() else {
                 return "enroll-disconnected";
             };
@@ -1250,6 +1396,7 @@ async fn run_enroll_task(
                 Ok(id) => id,
                 Err(e) => {
                     error!(error = %e, "EnrollCommit failed");
+                    *guard = None;
                     return "enroll-failed";
                 }
             }
@@ -1351,10 +1498,16 @@ pub async fn register_interfaces(
 mod tests {
     use super::*;
 
-    fn make_claim(op: ActiveOp, cancel_flag: Option<Arc<AtomicBool>>, last_activity: Instant) -> ClaimState {
+    fn make_claim(
+        op: ActiveOp,
+        owner_is_root: bool,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        last_activity: Instant,
+    ) -> ClaimState {
         ClaimState {
             owner_bus_name: ":1.42".into(),
             username: "alice".into(),
+            owner_is_root,
             op,
             cancel_flag,
             task: None,
@@ -1366,18 +1519,53 @@ mod tests {
     fn idle_claim_preemption_and_active_protection() {
         let now = Instant::now();
 
-        // Active verify/enroll MUST NOT be preempted even by root or after timeout.
-        let active_verify = make_claim(ActiveOp::Verifying, None, now - Duration::from_secs(120));
-        assert!(!active_verify.is_idle());
-        assert!(!active_verify.can_be_preempted(false, now));
-        assert!(!active_verify.can_be_preempted(true, now));
+        // Root-owned active verify MUST NOT be preempted even by another root caller.
+        let root_verify = make_claim(
+            ActiveOp::Verifying,
+            true,
+            None,
+            now - Duration::from_secs(120),
+        );
+        assert!(!root_verify.is_idle());
+        assert!(!root_verify.can_be_preempted(false, now));
+        assert!(!root_verify.can_be_preempted(true, now));
 
-        let active_enroll = make_claim(ActiveOp::Enrolling, None, now - Duration::from_secs(120));
+        // Unprivileged active verify MUST NOT be preempted by another unprivileged caller,
+        // but CAN be preempted by root (pam_fprintd) to prevent priority-inversion DoS.
+        let user_verify = make_claim(
+            ActiveOp::Verifying,
+            false,
+            None,
+            now - Duration::from_secs(120),
+        );
+        assert!(!user_verify.is_idle());
+        assert!(!user_verify.can_be_preempted(false, now));
+        assert!(user_verify.can_be_preempted(true, now));
+
+        // Active enrollment and deletion MUST NOT be preempted even by root.
+        let active_enroll = make_claim(
+            ActiveOp::Enrolling,
+            false,
+            None,
+            now - Duration::from_secs(120),
+        );
         assert!(!active_enroll.is_idle());
+        assert!(!active_enroll.can_be_preempted(false, now));
         assert!(!active_enroll.can_be_preempted(true, now));
 
+        let active_delete = make_claim(
+            ActiveOp::Deleting,
+            false,
+            None,
+            now - Duration::from_secs(120),
+        );
+        assert!(!active_delete.is_idle());
+        assert!(!active_delete.can_be_preempted(false, now));
+        assert!(!active_delete.can_be_preempted(true, now));
+        assert!(!active_delete.matches_stop_request(None));
+
         // Fresh idle claim cannot be preempted by unprivileged caller, CAN be preempted by root.
-        let fresh_idle = make_claim(ActiveOp::None, None, now);
+        let fresh_idle = make_claim(ActiveOp::None, false, None, now);
         assert!(fresh_idle.is_idle());
         assert!(!fresh_idle.can_be_preempted(false, now));
         assert!(fresh_idle.can_be_preempted(true, now));
@@ -1385,6 +1573,7 @@ mod tests {
         // Expired idle claim CAN be preempted by any caller (prevents unprivileged claim DoS).
         let stale_idle = make_claim(
             ActiveOp::VerifyFinished,
+            false,
             None,
             now - IDLE_CLAIM_TIMEOUT - Duration::from_secs(1),
         );
@@ -1399,7 +1588,7 @@ mod tests {
         let active_cancel = Arc::new(AtomicBool::new(false));
         let stale_cancel = Arc::new(AtomicBool::new(true));
 
-        let mut claim = make_claim(ActiveOp::Verifying, Some(active_cancel.clone()), now);
+        let mut claim = make_claim(ActiveOp::Verifying, false, Some(active_cancel.clone()), now);
 
         // Stale task from a prior claim/invocation MUST NOT clobber the active claim.
         assert!(!claim.finish_task_if_current(&stale_cancel, ActiveOp::VerifyFinished, now));

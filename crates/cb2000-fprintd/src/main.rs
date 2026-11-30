@@ -73,20 +73,26 @@ async fn main() -> Result<()> {
         warn!(error = %e, "Initial CB2000 probe deferred until first client request");
     }
 
+    // Subscribe to NameOwnerChanged BEFORE claiming BUS_NAME so fast D-Bus-activated
+    // clients cannot disconnect before the match rule is installed.
+    let dbus_proxy = DBusProxy::new(&conn)
+        .await
+        .context("Failed to create org.freedesktop.DBus proxy")?;
+    let owner_stream = dbus_proxy
+        .receive_name_owner_changed()
+        .await
+        .context("Failed to subscribe to NameOwnerChanged")?;
+    let monitor_state = state.clone();
+    let monitor_conn = conn.clone();
+    tokio::spawn(async move {
+        monitor_name_owner_changes(owner_stream, monitor_conn, monitor_state).await;
+    });
+
     conn.request_name(BUS_NAME)
         .await
         .context("Failed to claim D-Bus name net.reactivated.Fprint (is upstream fprintd running?)")?;
 
     info!(bus_name = BUS_NAME, "Serving net.reactivated.Fprint on system bus");
-
-    // Monitor client disconnects so orphaned claims/captures are cancelled immediately.
-    let monitor_state = state.clone();
-    let monitor_conn = conn.clone();
-    tokio::spawn(async move {
-        if let Err(e) = monitor_name_owner_changes(monitor_conn, monitor_state).await {
-            error!(error = %e, "NameOwnerChanged monitor exited");
-        }
-    });
 
     // Wait cleanly for SIGINT or SIGTERM.
     let mut sigterm =
@@ -103,9 +109,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn monitor_name_owner_changes(conn: Connection, state: Arc<DaemonState>) -> Result<()> {
-    let proxy = DBusProxy::new(&conn).await?;
-    let mut stream = proxy.receive_name_owner_changed().await?;
+async fn monitor_name_owner_changes(
+    mut stream: zbus::fdo::NameOwnerChangedStream,
+    conn: Connection,
+    state: Arc<DaemonState>,
+) {
     while let Some(signal) = stream.next().await {
         if let Ok(args) = signal.args() {
             if args.new_owner().is_none() {
@@ -115,7 +123,7 @@ async fn monitor_name_owner_changes(conn: Connection, state: Arc<DaemonState>) -
             }
         }
     }
-    Ok(())
+    error!("NameOwnerChanged monitor stream ended unexpectedly");
 }
 
 fn load_trusted_cas(dir: Option<&std::path::Path>) -> Result<Vec<Vec<u8>>> {

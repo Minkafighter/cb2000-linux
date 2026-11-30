@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::runtime::{Builder, Runtime};
 use tracing::{error, info};
+use zeroize::Zeroize;
 
 const DEFAULT_TOD_PIN_FILE: &str = "/var/lib/fprint/cb2000-sdcp-pin.json";
 const ENV_TOD_PIN_FILE: &str = "CB2000_TOD_PIN_FILE";
@@ -375,8 +376,9 @@ impl UsbTransport for FfiUsbTransport {
 /// Opaque handle exposed across the C FFI boundary.
 pub struct Cb2000TodHandle {
     rt: Runtime,
-    dev: Cb2000Device<FfiUsbTransport>,
+    dev: Mutex<Option<Cb2000Device<FfiUsbTransport>>>,
     cancel: Arc<AtomicBool>,
+    closed: AtomicBool,
     op_lock: Mutex<()>,
     last_error: Mutex<String>,
 }
@@ -406,6 +408,11 @@ fn map_proto_error(err: &ProtoError) -> i32 {
 }
 
 fn record_proto_error(handle: &Cb2000TodHandle, err: ProtoError) -> i32 {
+    if matches!(err, ProtoError::Sdcp(_)) {
+        // Tear down and zeroize the suspect SDCP session so subsequent operations fail closed
+        // until libfprint closes and re-opens the device with fresh attestation.
+        *handle.dev.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     let code = map_proto_error(&err);
     handle.set_error(err.to_string());
     code
@@ -421,15 +428,32 @@ fn emit_progress(cb: Cb2000ProgressCb, ctx: SendPtr, kind: u32, value: u32) {
     }
 }
 
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 /// # Safety
 /// Caller must ensure `handle` is either null or a live pointer returned by `cb2000_tod_open`
 /// that has not yet been freed by `cb2000_tod_close`.
-unsafe fn borrow_handle<'a>(handle: *const Cb2000TodHandle) -> Result<&'a Cb2000TodHandle, i32> {
-    if handle.is_null() {
+unsafe fn borrow_handle(handle: *const Cb2000TodHandle) -> Result<Arc<Cb2000TodHandle>, i32> {
+    if handle.is_null() || !handle.is_aligned() {
         return Err(CB2000_TOD_ERR_INVALID_ARG);
     }
-    // SAFETY: Caller guarantees `handle` points to a valid live `Cb2000TodHandle`.
-    Ok(unsafe { &*handle })
+    // SAFETY: `handle` was produced via `Arc::into_raw` in `cb2000_tod_open`. Incrementing
+    // the strong count avoids forming a `Unique` Box alias and defers deallocation if a
+    // reentrant/concurrent `cb2000_tod_close` executes while an FFI frame is still active.
+    let arc = unsafe {
+        Arc::increment_strong_count(handle);
+        Arc::from_raw(handle)
+    };
+    if arc.closed.load(Ordering::SeqCst) {
+        return Err(CB2000_TOD_ERR_INVALID_ARG);
+    }
+    Ok(arc)
 }
 
 fn guard_ffi(f: impl FnOnce() -> i32) -> i32 {
@@ -450,16 +474,22 @@ pub unsafe extern "C" fn cb2000_tod_open(
     out_caps: *mut Cb2000TodCaps,
 ) -> i32 {
     guard_ffi(|| {
-        if vtable.is_null() || out_handle.is_null() || out_caps.is_null() {
+        if vtable.is_null()
+            || out_handle.is_null()
+            || out_caps.is_null()
+            || !vtable.is_aligned()
+            || !out_handle.is_aligned()
+            || !out_caps.is_aligned()
+        {
             return CB2000_TOD_ERR_INVALID_ARG;
         }
-        // SAFETY: `out_handle` was verified non-null above.
+        // SAFETY: `out_handle` was verified non-null and aligned above.
         unsafe {
             *out_handle = ptr::null_mut();
         }
 
-        // SAFETY: `vtable` is verified non-null and points to a valid `Cb2000UsbVtable`.
-        let vt = unsafe { *vtable };
+        // SAFETY: `vtable` is verified non-null, aligned, and points to a valid `Cb2000UsbVtable`.
+        let vt = unsafe { ptr::read(vtable) };
         let (Some(control_in), Some(bulk_out), Some(bulk_in)) =
             (vt.control_in, vt.bulk_out, vt.bulk_in)
         else {
@@ -558,18 +588,19 @@ pub unsafe extern "C" fn cb2000_tod_open(
             max_slots: u32::try_from(caps.max_slots).unwrap_or(10),
         };
 
-        let boxed = Box::new(Cb2000TodHandle {
+        let arc = Arc::new(Cb2000TodHandle {
             rt,
-            dev,
+            dev: Mutex::new(Some(dev)),
             cancel: Arc::new(AtomicBool::new(false)),
+            closed: AtomicBool::new(false),
             op_lock: Mutex::new(()),
             last_error: Mutex::new(String::new()),
         });
 
-        // SAFETY: `out_caps` and `out_handle` were verified non-null above.
+        // SAFETY: `out_caps` and `out_handle` were verified non-null and aligned above.
         unsafe {
             *out_caps = c_caps;
-            *out_handle = Box::into_raw(boxed);
+            *out_handle = Arc::into_raw(arc).cast_mut();
         }
         CB2000_TOD_OK
     })
@@ -578,17 +609,19 @@ pub unsafe extern "C" fn cb2000_tod_open(
 /// Close and free a `Cb2000TodHandle`. Safe to call with `NULL`.
 ///
 /// # Safety
-/// `handle` must be null or a valid live pointer from `cb2000_tod_open` with no concurrent
-/// callers remaining.
+/// `handle` must be null or a valid live pointer from `cb2000_tod_open` not previously closed.
 #[no_mangle]
 pub unsafe extern "C" fn cb2000_tod_close(handle: *mut Cb2000TodHandle) {
-    if handle.is_null() {
+    if handle.is_null() || !handle.is_aligned() {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Caller transfers exclusive ownership of `handle` at close.
-        let boxed = unsafe { Box::from_raw(handle) };
-        drop(boxed);
+        // SAFETY: Reclaims the owner's `Arc` reference created by `Arc::into_raw` in `cb2000_tod_open`.
+        // If another frame holds a cloned `Arc`, deallocation is safely deferred until it exits.
+        let arc = unsafe { Arc::from_raw(handle.cast_const()) };
+        arc.closed.store(true, Ordering::SeqCst);
+        arc.cancel.store(true, Ordering::SeqCst);
+        drop(arc);
     }));
 }
 
@@ -638,15 +671,20 @@ pub unsafe extern "C" fn cb2000_tod_enroll(
         h.cancel.store(false, Ordering::SeqCst);
         let pctx = SendPtr(progress_ctx);
 
-        let res: Result<EnrollOutcome, ProtoError> = h.rt.block_on(async {
-            let nonce = h.dev.enroll_begin().await?;
-            let total_stages = h.dev.capabilities().enroll_stages;
-            let mut completed = 0u32;
+        let res: Result<EnrollOutcome, ProtoError> = {
+            let dev_guard = h.dev.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(dev) = dev_guard.as_ref() else {
+                h.set_error("SDCP session invalidated; reopen device".to_string());
+                return CB2000_TOD_ERR_SDCP;
+            };
+            h.rt.block_on(async {
+                let nonce = dev.enroll_begin().await?;
+                let total_stages = dev.capabilities().enroll_stages;
+                let mut completed = 0u32;
 
-            while completed < total_stages {
-                emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_FINGER_NEEDED, completed);
-                h.dev
-                    .wait_for_capture(
+                while completed < total_stages {
+                    emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_FINGER_NEEDED, completed);
+                    dev.wait_for_capture(
                         CapturePurpose::Enroll,
                         h.cancel.clone(),
                         Some(CAPTURE_WAIT_TIMEOUT),
@@ -658,24 +696,43 @@ pub unsafe extern "C" fn cb2000_tod_enroll(
                     )
                     .await?;
 
-                emit_progress(
-                    progress_cb,
-                    pctx,
-                    CB2000_TOD_EVENT_FINGER_PRESENT,
-                    completed,
-                );
-                let outcome = h.dev.enroll_accept_sample().await?;
-                if outcome.accepted {
-                    completed += 1;
-                    emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_STAGE_PASSED, completed);
-                    if completed < total_stages {
-                        h.dev
-                            .wait_for_finger_up(
+                    emit_progress(
+                        progress_cb,
+                        pctx,
+                        CB2000_TOD_EVENT_FINGER_PRESENT,
+                        completed,
+                    );
+                    let outcome = dev.enroll_accept_sample().await?;
+                    if outcome.accepted {
+                        completed += 1;
+                        emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_STAGE_PASSED, completed);
+                        if completed < total_stages {
+                            dev.wait_for_finger_up(
                                 CapturePurpose::Enroll,
                                 h.cancel.clone(),
                                 Some(FINGER_UP_WAIT_TIMEOUT),
                             )
                             .await?;
+                            emit_progress(
+                                progress_cb,
+                                pctx,
+                                CB2000_TOD_EVENT_FINGER_REMOVED,
+                                completed,
+                            );
+                        }
+                    } else {
+                        emit_progress(
+                            progress_cb,
+                            pctx,
+                            CB2000_TOD_EVENT_RETRY_SCAN,
+                            u32::from(outcome.status_code),
+                        );
+                        dev.wait_for_finger_up(
+                            CapturePurpose::Enroll,
+                            h.cancel.clone(),
+                            Some(FINGER_UP_WAIT_TIMEOUT),
+                        )
+                        .await?;
                         emit_progress(
                             progress_cb,
                             pctx,
@@ -683,62 +740,43 @@ pub unsafe extern "C" fn cb2000_tod_enroll(
                             completed,
                         );
                     }
-                } else {
-                    emit_progress(
-                        progress_cb,
-                        pctx,
-                        CB2000_TOD_EVENT_RETRY_SCAN,
-                        u32::from(outcome.status_code),
-                    );
-                    h.dev
-                        .wait_for_finger_up(
-                            CapturePurpose::Enroll,
-                            h.cancel.clone(),
-                            Some(FINGER_UP_WAIT_TIMEOUT),
-                        )
-                        .await?;
+                }
+
+                if dev.check_duplicate().await?.is_some() {
                     emit_progress(
                         progress_cb,
                         pctx,
                         CB2000_TOD_EVENT_FINGER_REMOVED,
                         completed,
                     );
+                    return Ok(EnrollOutcome::Duplicate);
                 }
-            }
 
-            if h.dev.check_duplicate().await?.is_some() {
+                let enrollment_id = dev.enroll_commit(sub_factor, &nonce).await?;
                 emit_progress(
                     progress_cb,
                     pctx,
                     CB2000_TOD_EVENT_FINGER_REMOVED,
                     completed,
                 );
-                return Ok(EnrollOutcome::Duplicate);
-            }
-
-            let enrollment_id = h.dev.enroll_commit(sub_factor, &nonce).await?;
-            emit_progress(
-                progress_cb,
-                pctx,
-                CB2000_TOD_EVENT_FINGER_REMOVED,
-                completed,
-            );
-            Ok(EnrollOutcome::Committed(enrollment_id))
-        });
+                Ok(EnrollOutcome::Committed(enrollment_id))
+            })
+        };
 
         match res {
-            Ok(EnrollOutcome::Committed(id)) => {
+            Ok(EnrollOutcome::Committed(mut id)) => {
                 // SAFETY: `out_enrollment_id` was verified non-null and writable for 32 bytes.
                 unsafe {
                     ptr::copy_nonoverlapping(id.as_ptr(), out_enrollment_id, SDCP_DIGEST_LEN);
                 }
+                id.zeroize();
                 CB2000_TOD_OK
             }
             Ok(EnrollOutcome::Duplicate) => {
                 h.set_error("enrolled finger duplicates an existing template".to_string());
                 CB2000_TOD_ERR_DUPLICATE
             }
-            Err(e) => record_proto_error(h, e),
+            Err(e) => record_proto_error(&h, e),
         }
     })
 }
@@ -773,10 +811,15 @@ pub unsafe extern "C" fn cb2000_tod_identify(
         h.cancel.store(false, Ordering::SeqCst);
         let pctx = SendPtr(progress_ctx);
 
-        let res: Result<IdentifyOutcome, ProtoError> = h.rt.block_on(async {
-            emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_FINGER_NEEDED, 0);
-            h.dev
-                .wait_for_capture(
+        let res: Result<IdentifyOutcome, ProtoError> = {
+            let dev_guard = h.dev.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(dev) = dev_guard.as_ref() else {
+                h.set_error("SDCP session invalidated; reopen device".to_string());
+                return CB2000_TOD_ERR_SDCP;
+            };
+            h.rt.block_on(async {
+                emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_FINGER_NEEDED, 0);
+                dev.wait_for_capture(
                     CapturePurpose::Identify,
                     h.cancel.clone(),
                     Some(CAPTURE_WAIT_TIMEOUT),
@@ -788,16 +831,17 @@ pub unsafe extern "C" fn cb2000_tod_identify(
                 )
                 .await?;
 
-            emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_FINGER_PRESENT, 0);
-            let outcome = h.dev.identify_captured().await;
-            emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_FINGER_REMOVED, 0);
-            outcome
-        });
+                emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_FINGER_PRESENT, 0);
+                let outcome = dev.identify_captured().await;
+                emit_progress(progress_cb, pctx, CB2000_TOD_EVENT_FINGER_REMOVED, 0);
+                outcome
+            })
+        };
 
         match res {
             Ok(IdentifyOutcome::Match {
                 sub_factor,
-                enrollment_id,
+                mut enrollment_id,
                 ..
             }) => {
                 if !out_sub_factor.is_null() {
@@ -814,6 +858,7 @@ pub unsafe extern "C" fn cb2000_tod_identify(
                         SDCP_DIGEST_LEN,
                     );
                 }
+                enrollment_id.zeroize();
                 CB2000_TOD_OK
             }
             Ok(IdentifyOutcome::NoMatch) => {
@@ -830,7 +875,7 @@ pub unsafe extern "C" fn cb2000_tod_identify(
                 h.set_error(format!("bad capture quality (code=0x{code:02x})"));
                 CB2000_TOD_ERR_BAD_CAPTURE
             }
-            Err(e) => record_proto_error(h, e),
+            Err(e) => record_proto_error(&h, e),
         }
     })
 }
@@ -848,7 +893,12 @@ pub unsafe extern "C" fn cb2000_tod_list_slots(
     out_count: *mut usize,
 ) -> i32 {
     guard_ffi(|| {
-        if out_count.is_null() || (max_slots > 0 && out_slots.is_null()) {
+        let max_bytes = max_slots.checked_mul(std::mem::size_of::<Cb2000TodSlot>());
+        if out_count.is_null()
+            || !out_count.is_aligned()
+            || max_bytes.is_none_or(|b| b > isize::MAX as usize)
+            || (max_slots > 0 && (out_slots.is_null() || !out_slots.is_aligned()))
+        {
             return CB2000_TOD_ERR_INVALID_ARG;
         }
         // SAFETY: Caller guarantees `handle` is live until `cb2000_tod_close`.
@@ -860,9 +910,17 @@ pub unsafe extern "C" fn cb2000_tod_list_slots(
         let _op_guard = h.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         h.clear_error();
 
-        let owned = match h.rt.block_on(h.dev.list_owned_slots()) {
+        let owned_res = {
+            let dev_guard = h.dev.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(dev) = dev_guard.as_ref() else {
+                h.set_error("SDCP session invalidated; reopen device".to_string());
+                return CB2000_TOD_ERR_SDCP;
+            };
+            h.rt.block_on(dev.list_owned_slots())
+        };
+        let mut owned = match owned_res {
             Ok(slots) => slots,
-            Err(e) => return record_proto_error(h, e),
+            Err(e) => return record_proto_error(&h, e),
         };
 
         let copy_len = owned.len().min(max_slots);
@@ -872,12 +930,15 @@ pub unsafe extern "C" fn cb2000_tod_list_slots(
                 sub_factor: s.sub_factor,
                 enrollment_id: s.enrollment_id,
             };
-            // SAFETY: `out_slots` was checked non-null and writable for `max_slots > idx` elements.
+            // SAFETY: `out_slots` was checked non-null, aligned, and bounded above.
             unsafe {
                 ptr::write(out_slots.add(idx), slot);
             }
         }
-        // SAFETY: `out_count` was checked non-null above.
+        for s in owned.iter_mut() {
+            s.enrollment_id.zeroize();
+        }
+        // SAFETY: `out_count` was checked non-null and aligned above.
         unsafe {
             ptr::write(out_count, copy_len);
         }
@@ -899,7 +960,7 @@ pub unsafe extern "C" fn cb2000_tod_delete_by_id(
             return CB2000_TOD_ERR_INVALID_ARG;
         }
         // SAFETY: `enrollment_id` is non-null and readable for 32 bytes.
-        let target: [u8; SDCP_DIGEST_LEN] = match unsafe {
+        let mut target: [u8; SDCP_DIGEST_LEN] = match unsafe {
             slice::from_raw_parts(enrollment_id, SDCP_DIGEST_LEN)
         }
         .try_into()
@@ -911,25 +972,40 @@ pub unsafe extern "C" fn cb2000_tod_delete_by_id(
         // SAFETY: Caller guarantees `handle` is live until `cb2000_tod_close`.
         let h = match unsafe { borrow_handle(handle) } {
             Ok(h) => h,
-            Err(code) => return code,
+            Err(code) => {
+                target.zeroize();
+                return code;
+            }
         };
 
         let _op_guard = h.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         h.clear_error();
 
-        let deleted = match h.rt.block_on(async {
-            let owned = h.dev.list_owned_slots().await?;
-            let mut count = 0usize;
-            for slot in owned {
-                if bool::from(slot.enrollment_id.ct_eq(&target)) {
-                    h.dev.delete_owned_slot(slot.slot_index).await?;
-                    count += 1;
+        let deleted_res = {
+            let dev_guard = h.dev.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(dev) = dev_guard.as_ref() else {
+                target.zeroize();
+                h.set_error("SDCP session invalidated; reopen device".to_string());
+                return CB2000_TOD_ERR_SDCP;
+            };
+            h.rt.block_on(async {
+                let mut owned = dev.list_owned_slots().await?;
+                let mut count = 0usize;
+                for slot in owned.iter_mut() {
+                    if bool::from(slot.enrollment_id.ct_eq(&target)) {
+                        dev.delete_owned_slot(slot.slot_index).await?;
+                        count += 1;
+                    }
+                    slot.enrollment_id.zeroize();
                 }
-            }
-            Ok::<usize, ProtoError>(count)
-        }) {
+                Ok::<usize, ProtoError>(count)
+            })
+        };
+        target.zeroize();
+
+        let deleted = match deleted_res {
             Ok(n) => n,
-            Err(e) => return record_proto_error(h, e),
+            Err(e) => return record_proto_error(&h, e),
         };
 
         if deleted == 0 {
@@ -950,6 +1026,9 @@ pub unsafe extern "C" fn cb2000_tod_clear_storage(
     out_deleted: *mut usize,
 ) -> i32 {
     guard_ffi(|| {
+        if !out_deleted.is_null() && !out_deleted.is_aligned() {
+            return CB2000_TOD_ERR_INVALID_ARG;
+        }
         // SAFETY: Caller guarantees `handle` is live until `cb2000_tod_close`.
         let h = match unsafe { borrow_handle(handle) } {
             Ok(h) => h,
@@ -959,13 +1038,21 @@ pub unsafe extern "C" fn cb2000_tod_clear_storage(
         let _op_guard = h.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         h.clear_error();
 
-        let deleted = match h.rt.block_on(h.dev.delete_all_owned_slots()) {
+        let deleted_res = {
+            let dev_guard = h.dev.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(dev) = dev_guard.as_ref() else {
+                h.set_error("SDCP session invalidated; reopen device".to_string());
+                return CB2000_TOD_ERR_SDCP;
+            };
+            h.rt.block_on(dev.delete_all_owned_slots())
+        };
+        let deleted = match deleted_res {
             Ok(n) => n,
-            Err(e) => return record_proto_error(h, e),
+            Err(e) => return record_proto_error(&h, e),
         };
 
         if !out_deleted.is_null() {
-            // SAFETY: `out_deleted` was verified non-null above.
+            // SAFETY: `out_deleted` was verified non-null and aligned above.
             unsafe {
                 ptr::write(out_deleted, deleted);
             }
@@ -993,9 +1080,10 @@ pub unsafe extern "C" fn cb2000_tod_ct_eq_id(a: *const u8, b: *const u8) -> bool
     .unwrap_or(false)
 }
 
-/// Copy the last recorded error message as a NUL-terminated UTF-8 string into `buf`.
+/// Copy the last recorded error message as a valid NUL-terminated UTF-8 string into `buf`.
 ///
-/// Returns the number of bytes written excluding the NUL terminator.
+/// Truncates cleanly on a UTF-8 codepoint boundary and returns the number of bytes written
+/// excluding the NUL terminator.
 ///
 /// # Safety
 /// `handle` and `buf` may be null; if `buf` is non-null and `buf_len > 0`, `buf` must be
@@ -1006,22 +1094,23 @@ pub unsafe extern "C" fn cb2000_tod_last_error(
     buf: *mut u8,
     buf_len: usize,
 ) -> usize {
-    if handle.is_null() || buf.is_null() || buf_len == 0 {
+    if handle.is_null() || !handle.is_aligned() || buf.is_null() || buf_len == 0 {
         return 0;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `handle` is verified non-null and guaranteed live by caller.
-        let h = unsafe { &*handle };
+        // SAFETY: `handle` is verified non-null, aligned, and guaranteed live by caller.
+        let Ok(h) = (unsafe { borrow_handle(handle) }) else {
+            return 0;
+        };
         let msg = h
             .last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let bytes = msg.as_bytes();
-        let copy_len = bytes.len().min(buf_len - 1);
+        let copy_len = floor_utf8_boundary(&msg, buf_len - 1);
         // SAFETY: `buf` is writable for `buf_len` bytes and `copy_len < buf_len`.
         unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
+            ptr::copy_nonoverlapping(msg.as_ptr(), buf, copy_len);
             ptr::write(buf.add(copy_len), 0);
         }
         copy_len
@@ -1651,5 +1740,86 @@ mod tests {
 
         std::env::remove_var(ENV_TOD_PIN_FILE);
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn ffi_utf8_truncation_alignment_and_bounds_safety() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cb2000-tod-ffi-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let pin_file = tmp_dir.join("cb2000-sdcp-pin.json");
+        std::env::set_var(ENV_TOD_PIN_FILE, &pin_file);
+
+        // Verify floor_utf8_boundary never splits a multi-byte UTF-8 sequence.
+        let multi = "err: 日本語テスト";
+        for cap in 0..=multi.len() {
+            let cut = floor_utf8_boundary(multi, cap);
+            assert!(cut <= cap);
+            assert!(multi.is_char_boundary(cut));
+            assert!(std::str::from_utf8(&multi.as_bytes()[..cut]).is_ok());
+        }
+
+        let mut mock = MockUsbState::new();
+        let vtable = Cb2000UsbVtable {
+            control_in: Some(mock_control_in),
+            bulk_out: Some(mock_bulk_out),
+            bulk_in: Some(mock_bulk_in),
+        };
+        let mut handle: *mut Cb2000TodHandle = ptr::null_mut();
+        let mut caps = Cb2000TodCaps {
+            protocol_version: 0,
+            partition_id: 0,
+            supports_finger_up_poll: 0,
+            _reserved: 0,
+            enroll_stages: 0,
+            max_slots: 0,
+        };
+        assert_eq!(
+            unsafe {
+                cb2000_tod_open(
+                    &vtable,
+                    (&mut mock as *mut MockUsbState).cast(),
+                    &mut handle,
+                    &mut caps,
+                )
+            },
+            CB2000_TOD_OK
+        );
+
+        // Set a multi-byte UTF-8 error message and verify cb2000_tod_last_error truncates cleanly.
+        unsafe { &*handle }.set_error("err: 日本語テスト".to_string());
+        let mut small_buf = [0xAAu8; 8]; // 7 payload bytes would split '日' (bytes 5..8)
+        let written = unsafe { cb2000_tod_last_error(handle, small_buf.as_mut_ptr(), small_buf.len()) };
+        assert_eq!(written, 5);
+        assert_eq!(small_buf[written], 0);
+        assert_eq!(std::str::from_utf8(&small_buf[..written]).unwrap(), "err: ");
+
+        // Overflowing max_slots MUST be rejected cleanly before pointer arithmetic.
+        let mut slot_dummy = Cb2000TodSlot {
+            slot_index: 0,
+            sub_factor: 0,
+            enrollment_id: [0u8; 32],
+        };
+        let mut count = 0usize;
+        assert_eq!(
+            unsafe { cb2000_tod_list_slots(handle, &mut slot_dummy, usize::MAX, &mut count) },
+            CB2000_TOD_ERR_INVALID_ARG
+        );
+
+        // Unaligned handle / out_count MUST be rejected without UB.
+        let unaligned_count = (core::ptr::addr_of_mut!(count) as usize + 1) as *mut usize;
+        assert_eq!(
+            unsafe { cb2000_tod_list_slots(handle, &mut slot_dummy, 1, unaligned_count) },
+            CB2000_TOD_ERR_INVALID_ARG
+        );
+
+        unsafe {
+            cb2000_tod_close(handle);
+        }
+        std::env::remove_var(ENV_TOD_PIN_FILE);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

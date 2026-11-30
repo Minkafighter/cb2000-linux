@@ -19,6 +19,7 @@ serde_json.workspace = true
 hex.workspace = true
 subtle.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 der.workspace = true
