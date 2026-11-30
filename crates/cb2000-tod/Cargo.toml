@@ -23,7 +23,7 @@ tracing.workspace = true
 [dev-dependencies]
 der.workspace = true
 p256.workspace = true
-rand_core.workspace = true
+getrandom.workspace = true
 sha2.workspace = true
 spki.workspace = true
 x509-cert.workspace = true

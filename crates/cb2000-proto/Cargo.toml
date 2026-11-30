@@ -20,7 +20,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 p256.workspace = true
-rand_core.workspace = true
+getrandom.workspace = true
 der.workspace = true
 spki.workspace = true
 x509-cert.workspace = true

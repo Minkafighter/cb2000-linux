@@ -17,8 +17,8 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use zbus::message::Header;
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{interface, Connection, DBusError, ObjectServer, SignalContext};
+use zbus::object_server::SignalEmitter;
+use zbus::{interface, Connection, DBusError, ObjectServer, OwnedObjectPath};
 
 use crate::fingers::finger_name_to_sub_factor;
 use crate::polkit::{
@@ -328,7 +328,7 @@ pub struct FprintManager {
 }
 
 impl FprintManager {
-    pub fn new() -> Result<Self, zbus::zvariant::Error> {
+    pub fn new() -> Result<Self, zbus::Error> {
         Ok(Self {
             device_path: OwnedObjectPath::try_from(DEVICE_PATH)?,
         })
@@ -856,20 +856,20 @@ impl FprintDevice {
 
     #[zbus(signal)]
     async fn verify_finger_selected(
-        ctxt: &SignalContext<'_>,
+        emitter: &SignalEmitter<'_>,
         finger_name: &str,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn verify_status(
-        ctxt: &SignalContext<'_>,
+        emitter: &SignalEmitter<'_>,
         result: &str,
         done: bool,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn enroll_status(
-        ctxt: &SignalContext<'_>,
+        emitter: &SignalEmitter<'_>,
         result: &str,
         done: bool,
     ) -> zbus::Result<()>;
@@ -881,7 +881,7 @@ async fn emit_verify_finger_selected(conn: &Connection, finger_name: &str) {
         .interface::<_, FprintDevice>(DEVICE_PATH)
         .await
     {
-        let _ = FprintDevice::verify_finger_selected(iface.signal_context(), finger_name).await;
+        let _ = FprintDevice::verify_finger_selected(iface.signal_emitter(), finger_name).await;
     }
 }
 
@@ -891,7 +891,7 @@ async fn emit_verify_status(conn: &Connection, result: &str, done: bool) {
         .interface::<_, FprintDevice>(DEVICE_PATH)
         .await
     {
-        let _ = FprintDevice::verify_status(iface.signal_context(), result, done).await;
+        let _ = FprintDevice::verify_status(iface.signal_emitter(), result, done).await;
     }
 }
 
@@ -901,7 +901,7 @@ async fn emit_enroll_status(conn: &Connection, result: &str, done: bool) {
         .interface::<_, FprintDevice>(DEVICE_PATH)
         .await
     {
-        let _ = FprintDevice::enroll_status(iface.signal_context(), result, done).await;
+        let _ = FprintDevice::enroll_status(iface.signal_emitter(), result, done).await;
     }
 }
 
@@ -914,7 +914,7 @@ async fn emit_num_enroll_stages_changed(conn: &Connection) {
         let _ = iface
             .get()
             .await
-            .num_enroll_stages_changed(iface.signal_context())
+            .num_enroll_stages_changed(iface.signal_emitter())
             .await;
     }
 }
@@ -929,7 +929,7 @@ async fn set_finger_needed(state: &DaemonState, conn: &Connection, needed: bool)
             let _ = iface
                 .get()
                 .await
-                .finger_needed_changed(iface.signal_context())
+                .finger_needed_changed(iface.signal_emitter())
                 .await;
         }
     }
@@ -945,7 +945,7 @@ async fn set_finger_present(state: &DaemonState, conn: &Connection, present: boo
             let _ = iface
                 .get()
                 .await
-                .finger_present_changed(iface.signal_context())
+                .finger_present_changed(iface.signal_emitter())
                 .await;
         }
     }

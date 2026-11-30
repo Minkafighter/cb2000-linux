@@ -9,12 +9,13 @@
 //! - Full ECDSA P-256 attestation verification of the device Claim (`model_cert -> pk_d -> (h_f || pk_f)`)
 
 use der::{Decode, Encode};
-use hmac::{Hmac, Mac};
+use getrandom::SysRng;
+use hmac::{Hmac, KeyInit, Mac};
 use p256::ecdh::EphemeralSecret;
 use p256::ecdsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
-use p256::{EncodedPoint, PublicKey};
-use rand_core::{OsRng, RngCore};
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::Generate;
+use p256::{PublicKey, Sec1Point};
 use sha2::{Digest, Sha256};
 use spki::ObjectIdentifier;
 use subtle::ConstantTimeEq;
@@ -220,11 +221,12 @@ impl SdcpClientHandshake {
     /// Create a new SDCP Connect handshake using OS CSPRNG entropy.
     pub fn new() -> Result<Self, SdcpError> {
         let mut host_random = [0u8; SDCP_DIGEST_LEN];
-        OsRng.fill_bytes(&mut host_random);
+        getrandom::fill(&mut host_random).map_err(|_| SdcpError::CryptoInternal)?;
 
-        let ephemeral_secret = EphemeralSecret::random(&mut OsRng);
+        let ephemeral_secret = EphemeralSecret::try_generate_from_rng(&mut SysRng)
+            .map_err(|_| SdcpError::CryptoInternal)?;
         let pubkey = PublicKey::from(&ephemeral_secret);
-        let encoded = pubkey.to_encoded_point(false);
+        let encoded = pubkey.to_sec1_point(false);
         let host_pubkey_uncompressed: [u8; P256_UNCOMPRESSED_LEN] = encoded
             .as_bytes()
             .try_into()
@@ -317,9 +319,9 @@ impl SdcpClientHandshake {
             .map_err(|_| SdcpError::ModelSignatureInvalid)?;
 
         // 3. Verify s_d = ECDSA_Sign(sk_d, SHA-256([0xC0, 0x01] || h_f || pk_f)).
-        let pk_d_point = EncodedPoint::from_bytes(parsed.pk_d)
+        let pk_d_point = Sec1Point::from_bytes(parsed.pk_d)
             .map_err(|_| SdcpError::InvalidPublicKey("pk_d SEC1 encoding"))?;
-        let pk_d_vk = VerifyingKey::from_encoded_point(&pk_d_point)
+        let pk_d_vk = VerifyingKey::from_sec1_point(&pk_d_point)
             .map_err(|_| SdcpError::InvalidPublicKey("pk_d not on P-256"))?;
 
         let mut fw_hasher = Sha256::new();
@@ -387,8 +389,8 @@ impl SdcpClientHandshake {
         }
 
         let attestation = DeviceAttestation {
-            model_cert_subject: model_cert.tbs_certificate.subject.to_string(),
-            model_cert_issuer: model_cert.tbs_certificate.issuer.to_string(),
+            model_cert_subject: model_cert.tbs_certificate().subject().to_string(),
+            model_cert_issuer: model_cert.tbs_certificate().issuer().to_string(),
             model_cert_sha256: cert_sha256,
             firmware_hash: *parsed.h_f,
             device_pubkey_uncompressed: *parsed.pk_d,
@@ -416,10 +418,10 @@ pub struct SdcpSession {
 
 impl SdcpSession {
     /// Generate a fresh 32-byte cryptographically secure random nonce.
-    pub fn fresh_nonce() -> [u8; SDCP_DIGEST_LEN] {
+    pub fn fresh_nonce() -> Result<[u8; SDCP_DIGEST_LEN], SdcpError> {
         let mut nonce = [0u8; SDCP_DIGEST_LEN];
-        OsRng.fill_bytes(&mut nonce);
-        nonce
+        getrandom::fill(&mut nonce).map_err(|_| SdcpError::CryptoInternal)?;
+        Ok(nonce)
     }
 
     /// Build a CB2000 Reconnect Request wire payload (34 bytes): `[u16_le(32) || host_random(32)]`.
@@ -578,7 +580,7 @@ fn der_tlv_total_len(buf: &[u8]) -> Option<usize> {
 }
 
 fn extract_p256_verifying_key_from_cert(cert: &Certificate) -> Result<VerifyingKey, SdcpError> {
-    let spki = &cert.tbs_certificate.subject_public_key_info;
+    let spki = cert.tbs_certificate().subject_public_key_info();
     if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
         return Err(SdcpError::InvalidCertificate(format!(
             "unsupported SPKI algorithm OID {} (expected id-ecPublicKey)",
@@ -599,14 +601,14 @@ fn extract_p256_verifying_key_from_cert(cert: &Certificate) -> Result<VerifyingK
     }
 
     let key_bytes = spki.subject_public_key.raw_bytes();
-    let point = EncodedPoint::from_bytes(key_bytes)
+    let point = Sec1Point::from_bytes(key_bytes)
         .map_err(|_| SdcpError::InvalidCertificate("model cert SPKI is not SEC1 P-256".into()))?;
-    VerifyingKey::from_encoded_point(&point)
+    VerifyingKey::from_sec1_point(&point)
         .map_err(|_| SdcpError::InvalidCertificate("model cert SPKI is not on P-256 curve".into()))
 }
 
 fn cert_is_ca(cert: &Certificate) -> bool {
-    let Some(exts) = cert.tbs_certificate.extensions.as_ref() else {
+    let Some(exts) = cert.tbs_certificate().extensions() else {
         return false;
     };
     exts.iter().any(|ext| {
@@ -619,23 +621,23 @@ fn verify_cert_against_issuers(
     leaf: &Certificate,
     issuers_der: &[Vec<u8>],
 ) -> Result<(), SdcpError> {
-    if leaf.signature_algorithm != leaf.tbs_certificate.signature {
+    if leaf.signature_algorithm() != leaf.tbs_certificate().signature() {
         return Err(SdcpError::InvalidCertificate(
             "leaf cert outer signatureAlgorithm does not match tbsCertificate.signature".into(),
         ));
     }
-    if leaf.signature_algorithm.oid != OID_ECDSA_WITH_SHA256 {
+    if leaf.signature_algorithm().oid != OID_ECDSA_WITH_SHA256 {
         return Err(SdcpError::InvalidCertificate(format!(
             "unsupported leaf cert signature OID {} (only ecdsa-with-SHA256 is supported)",
-            leaf.signature_algorithm.oid
+            leaf.signature_algorithm().oid
         )));
     }
 
     let tbs_der = leaf
-        .tbs_certificate
+        .tbs_certificate()
         .to_der()
         .map_err(|e| SdcpError::InvalidCertificate(format!("re-encode tbs: {e}")))?;
-    let sig_der = leaf.signature.raw_bytes();
+    let sig_der = leaf.signature().raw_bytes();
     let sig = Signature::from_der(sig_der)
         .map_err(|_| SdcpError::InvalidCertificate("leaf cert signature is not DER ECDSA".into()))?;
     let tbs_hash = Sha256::digest(&tbs_der);
@@ -644,7 +646,7 @@ fn verify_cert_against_issuers(
         let Ok(issuer) = Certificate::from_der(issuer_der) else {
             continue;
         };
-        if issuer.tbs_certificate.subject != leaf.tbs_certificate.issuer {
+        if issuer.tbs_certificate().subject() != leaf.tbs_certificate().issuer() {
             continue;
         }
         if !cert_is_ca(&issuer) {
@@ -668,6 +670,27 @@ mod tests {
     use super::*;
     use p256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
 
+    #[derive(der::Sequence)]
+    struct TestTbsCertificate {
+        #[asn1(context_specific = "0", default = "Default::default")]
+        version: x509_cert::Version,
+        serial_number: x509_cert::serial_number::SerialNumber,
+        signature: spki::AlgorithmIdentifierOwned,
+        issuer: x509_cert::name::Name,
+        validity: x509_cert::time::Validity,
+        subject: x509_cert::name::Name,
+        subject_public_key_info: spki::SubjectPublicKeyInfoOwned,
+        #[asn1(context_specific = "3", tag_mode = "EXPLICIT", optional = "true")]
+        extensions: Option<x509_cert::ext::Extensions>,
+    }
+
+    #[derive(der::Sequence)]
+    struct TestCertificateDer {
+        tbs_certificate: TestTbsCertificate,
+        signature_algorithm: spki::AlgorithmIdentifierOwned,
+        signature: der::asn1::BitString,
+    }
+
     /// Build a minimal valid self-signed DER X.509 v3 certificate containing `model_vk` for tests.
     fn build_test_x509_der(model_sk: &SigningKey, is_ca: bool) -> Vec<u8> {
         use der::asn1::{BitString, OctetString};
@@ -676,7 +699,6 @@ mod tests {
         use x509_cert::name::Name;
         use x509_cert::serial_number::SerialNumber;
         use x509_cert::time::{Time, Validity};
-        use x509_cert::TbsCertificate;
 
         let ecdsa_sha256_oid = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
         let ec_pubkey_oid = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
@@ -691,23 +713,23 @@ mod tests {
             parameters: Some(der::Any::encode_from(&secp256r1_oid).unwrap()),
         };
 
-        let pub_bytes = model_sk.verifying_key().to_encoded_point(false);
+        let pub_bytes = model_sk.verifying_key().to_sec1_point(false);
         let spki = SubjectPublicKeyInfoOwned {
             algorithm: spki_alg,
             subject_public_key: BitString::from_bytes(pub_bytes.as_bytes()).unwrap(),
         };
 
         let name: Name = "CN=CB2000 Test Model Cert".parse().unwrap();
-        let validity = Validity {
-            not_before: Time::UtcTime(
+        let validity = Validity::new(
+            Time::UtcTime(
                 der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(1_700_000_000))
                     .unwrap(),
             ),
-            not_after: Time::UtcTime(
+            Time::UtcTime(
                 der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(1_900_000_000))
                     .unwrap(),
             ),
-        };
+        );
 
         let extensions = if is_ca {
             let bc = BasicConstraints {
@@ -724,7 +746,7 @@ mod tests {
             None
         };
 
-        let tbs = TbsCertificate {
+        let tbs = TestTbsCertificate {
             version: x509_cert::Version::V3,
             serial_number: SerialNumber::new(&[1u8]).unwrap(),
             signature: sig_alg.clone(),
@@ -732,8 +754,6 @@ mod tests {
             validity,
             subject: name,
             subject_public_key_info: spki,
-            issuer_unique_id: None,
-            subject_unique_id: None,
             extensions,
         };
 
@@ -742,7 +762,7 @@ mod tests {
         let sig: Signature = model_sk.sign_prehash(&tbs_hash).unwrap();
         let sig_der = sig.to_der();
 
-        let cert = Certificate {
+        let cert = TestCertificateDer {
             tbs_certificate: tbs,
             signature_algorithm: sig_alg,
             signature: BitString::from_bytes(sig_der.as_bytes()).unwrap(),
@@ -759,17 +779,17 @@ mod tests {
         let host_random = &req_wire[2..34];
         let host_pubkey = PublicKey::from_sec1_bytes(&req_wire[36..101]).unwrap();
 
-        let device_sk = SigningKey::random(&mut OsRng);
+        let device_sk = SigningKey::generate();
         let pk_d: [u8; 65] = device_sk
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .try_into()
             .unwrap();
 
-        let fw_ephemeral = EphemeralSecret::random(&mut OsRng);
+        let fw_ephemeral = EphemeralSecret::generate();
         let pk_f: [u8; 65] = PublicKey::from(&fw_ephemeral)
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .try_into()
             .unwrap();
@@ -794,7 +814,7 @@ mod tests {
         claim.extend_from_slice(&s_d.to_bytes());
 
         let mut r_d = [0u8; 32];
-        OsRng.fill_bytes(&mut r_d);
+        getrandom::fill(&mut r_d).unwrap();
 
         let shared = fw_ephemeral.diffie_hellman(&host_pubkey);
         let mut ctx = [0u8; 64];
@@ -823,7 +843,7 @@ mod tests {
 
     #[test]
     fn full_sdcp_handshake_enroll_identify_reconnect_roundtrip() {
-        let model_sk = SigningKey::random(&mut OsRng);
+        let model_sk = SigningKey::generate();
         let model_cert_der = build_test_x509_der(&model_sk, true);
 
         let hs = SdcpClientHandshake::new().unwrap();
@@ -841,7 +861,7 @@ mod tests {
         assert!(session.has_symmetric_key());
 
         // Reconnect verification
-        let r_h2 = SdcpSession::fresh_nonce();
+        let r_h2 = SdcpSession::fresh_nonce().unwrap();
         let reconn_mac = sdcp_mac(&dev_mk, b"reconnect", &[&r_h2]).unwrap();
         session.verify_reconnect(&r_h2, &reconn_mac).unwrap();
 
@@ -852,14 +872,14 @@ mod tests {
         assert_eq!(enroll_mac, dev_expected_enroll);
 
         // Authorized Identify MAC verifies
-        let id_nonce = SdcpSession::fresh_nonce();
+        let id_nonce = SdcpSession::fresh_nonce().unwrap();
         let id_mac = sdcp_mac(&dev_mk, b"identify", &[&id_nonce, &enroll_mac]).unwrap();
         session
             .verify_identify_mac(&id_nonce, &enroll_mac, &id_mac)
             .unwrap();
 
         // Replay with different nonce MUST fail
-        let other_nonce = SdcpSession::fresh_nonce();
+        let other_nonce = SdcpSession::fresh_nonce().unwrap();
         assert!(matches!(
             session.verify_identify_mac(&other_nonce, &enroll_mac, &id_mac),
             Err(SdcpError::IdentifyMacMismatch)
@@ -876,7 +896,7 @@ mod tests {
 
     #[test]
     fn rejects_tampered_claim_signature() {
-        let model_sk = SigningKey::random(&mut OsRng);
+        let model_sk = SigningKey::generate();
         let model_cert_der = build_test_x509_der(&model_sk, false);
 
         let hs = SdcpClientHandshake::new().unwrap();
@@ -897,7 +917,7 @@ mod tests {
 
     #[test]
     fn rejects_swapped_device_pubkey_and_non_ca_issuer() {
-        let model_sk = SigningKey::random(&mut OsRng);
+        let model_sk = SigningKey::generate();
         let leaf_cert_der = build_test_x509_der(&model_sk, false);
 
         // First sensor succeeds and yields a concrete pk_d hash.

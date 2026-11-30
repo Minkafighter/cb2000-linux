@@ -8,8 +8,7 @@ use std::time::Duration;
 
 use zbus::fdo::DBusProxy;
 use zbus::names::UniqueName;
-use zbus::zvariant::Value;
-use zbus::{Connection, Proxy};
+use zbus::{Connection, Proxy, Variant};
 
 use crate::store::validate_username;
 
@@ -133,9 +132,9 @@ pub async fn check_polkit(
     .await
     .map_err(|e| zbus::fdo::Error::AuthFailed(format!("polkit unavailable: {e}")))?;
 
-    let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
-    subject_details.insert("name", Value::from(sender.as_str()));
-    let subject: (&str, HashMap<&str, Value<'_>>) = ("system-bus-name", subject_details);
+    let mut subject_details: HashMap<&str, Variant<'_>> = HashMap::new();
+    subject_details.insert("name", Variant::from(sender.as_str()));
+    let subject: (&str, HashMap<&str, Variant<'_>>) = ("system-bus-name", subject_details);
     let details: HashMap<&str, &str> = HashMap::new();
     let flags: u32 = if allow_user_interaction { 1 } else { 0 };
     let cancellation_id = "";

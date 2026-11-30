@@ -69,7 +69,7 @@ Both modes integrate seamlessly with:
 
 ## Build & Test
 
-Requires Rust 1.78+ (`rustup`).
+Requires Rust 1.89+ (`rustup`).
 
 ```bash
 # Run unit & FFI round-trip tests (SDCP crypto, tamper/replay rejection, MockCb2000 emulator, cb2000-tod C ABI, store & rate limiter)

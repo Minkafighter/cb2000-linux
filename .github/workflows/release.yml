@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Determine release tag
         id: tag
@@ -47,6 +47,12 @@ jobs:
         with:
           components: clippy
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Run security audit
+        run: cargo audit --deny warnings
+
       - name: Run clippy
         run: cargo clippy --workspace -- -D warnings
 
@@ -54,7 +60,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release binaries
-        run: cargo build --release -p cb2000-fprintd -p cb2000-cli
+        run: cargo build --release --locked -p cb2000-fprintd -p cb2000-cli
 
       - name: Stage release tarball and checksums
         env:

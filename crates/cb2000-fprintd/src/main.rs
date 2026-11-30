@@ -65,7 +65,7 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to connect to the D-Bus system bus")?;
 
-    register_interfaces(&conn.object_server(), state.clone(), conn.clone())
+    register_interfaces(conn.object_server(), state.clone(), conn.clone())
         .await
         .context("Failed to register net.reactivated.Fprint interfaces")?;
 

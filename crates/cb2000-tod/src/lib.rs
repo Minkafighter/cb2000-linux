@@ -1040,10 +1040,30 @@ mod tests {
     use cb2000_sdcp::{kbkdf_counter_hmac_sha256, sdcp_mac, SDCP_FW_BINDING_PREFIX};
     use p256::ecdh::EphemeralSecret;
     use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    use p256::elliptic_curve::Generate;
     use p256::PublicKey;
     use sha2::{Digest, Sha256};
     use std::collections::VecDeque;
+
+    #[derive(der::Sequence)]
+    struct TestTbsCertificate {
+        #[asn1(context_specific = "0", default = "Default::default")]
+        version: x509_cert::Version,
+        serial_number: x509_cert::serial_number::SerialNumber,
+        signature: spki::AlgorithmIdentifierOwned,
+        issuer: x509_cert::name::Name,
+        validity: x509_cert::time::Validity,
+        subject: x509_cert::name::Name,
+        subject_public_key_info: spki::SubjectPublicKeyInfoOwned,
+    }
+
+    #[derive(der::Sequence)]
+    struct TestCertificateDer {
+        tbs_certificate: TestTbsCertificate,
+        signature_algorithm: spki::AlgorithmIdentifierOwned,
+        signature: der::asn1::BitString,
+    }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1076,7 +1096,6 @@ mod tests {
         use x509_cert::name::Name;
         use x509_cert::serial_number::SerialNumber;
         use x509_cert::time::{Time, Validity};
-        use x509_cert::{Certificate, TbsCertificate};
 
         let sig_alg = AlgorithmIdentifierOwned {
             oid: ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2"),
@@ -1088,34 +1107,31 @@ mod tests {
                 der::Any::encode_from(&ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7")).unwrap(),
             ),
         };
-        let pub_bytes = sk.verifying_key().to_encoded_point(false);
-        let tbs = TbsCertificate {
+        let pub_bytes = sk.verifying_key().to_sec1_point(false);
+        let tbs = TestTbsCertificate {
             version: x509_cert::Version::V3,
             serial_number: SerialNumber::new(&[1]).unwrap(),
             signature: sig_alg.clone(),
             issuer: "CN=Mock CB2000".parse::<Name>().unwrap(),
-            validity: Validity {
-                not_before: Time::UtcTime(
+            validity: Validity::new(
+                Time::UtcTime(
                     der::asn1::UtcTime::from_unix_duration(Duration::from_secs(1_700_000_000))
                         .unwrap(),
                 ),
-                not_after: Time::UtcTime(
+                Time::UtcTime(
                     der::asn1::UtcTime::from_unix_duration(Duration::from_secs(1_900_000_000))
                         .unwrap(),
                 ),
-            },
+            ),
             subject: "CN=Mock CB2000".parse::<Name>().unwrap(),
             subject_public_key_info: SubjectPublicKeyInfoOwned {
                 algorithm: spki_alg,
                 subject_public_key: BitString::from_bytes(pub_bytes.as_bytes()).unwrap(),
             },
-            issuer_unique_id: None,
-            subject_unique_id: None,
-            extensions: None,
         };
         let tbs_der = tbs.to_der().unwrap();
         let sig: Signature = sk.sign_prehash(&Sha256::digest(&tbs_der)).unwrap();
-        let cert = Certificate {
+        let cert = TestCertificateDer {
             tbs_certificate: tbs,
             signature_algorithm: sig_alg,
             signature: BitString::from_bytes(sig.to_der().as_bytes()).unwrap(),
@@ -1125,8 +1141,7 @@ mod tests {
 
     impl MockUsbState {
         fn new() -> Self {
-            let mut rng = rand_core::OsRng;
-            let model_sk = SigningKey::random(&mut rng);
+            let model_sk = SigningKey::generate();
             let model_cert_der = test_cert(&model_sk);
             let mut slots: Vec<MockSlot> = (0..MAX_SLOTS)
                 .map(|_| MockSlot {
@@ -1147,7 +1162,7 @@ mod tests {
             Self {
                 model_sk,
                 model_cert_der,
-                device_sk: SigningKey::random(&mut rng),
+                device_sk: SigningKey::generate(),
                 pending_hdr: None,
                 in_queue: VecDeque::new(),
                 mac_key: [0u8; 32],
@@ -1169,17 +1184,16 @@ mod tests {
                     let req = payload.unwrap();
                     let r_h = &req[2..34];
                     let pk_h = PublicKey::from_sec1_bytes(&req[36..101]).unwrap();
-                    let mut rng = rand_core::OsRng;
                     let pk_d: [u8; 65] = self
                         .device_sk
                         .verifying_key()
-                        .to_encoded_point(false)
+                        .to_sec1_point(false)
                         .as_bytes()
                         .try_into()
                         .unwrap();
-                    let fw_sk = EphemeralSecret::random(&mut rng);
+                    let fw_sk = EphemeralSecret::generate();
                     let pk_f: [u8; 65] = PublicKey::from(&fw_sk)
-                        .to_encoded_point(false)
+                        .to_sec1_point(false)
                         .as_bytes()
                         .try_into()
                         .unwrap();
