@@ -1,6 +1,7 @@
 <p align="center">
   <img src="assets/header.svg" alt="CB2000-Linux — Clean-Room Rust SDCP Fingerprint Driver" width="100%" />
 </p>
+
 # CB2000 Linux Fingerprint Driver (Clean-Room Rust + Native `libfprint` TOD)
 
 A **100% clean-room, memory-safe Rust** Linux fingerprint driver for the **CanvasBio CB2000 (`2df0:0007`)** Match-on-Chip (MoC) fingerprint sensor found in the **Samsung Galaxy Book5 360** (and compatible laptops).
@@ -58,13 +59,13 @@ Both modes integrate seamlessly with:
 
 1. **Mandatory SDCP Cryptography (No Plaintext Fallback)**:
    - Ephemeral NIST P-256 ECDH key agreement with OS CSPRNG (`getrandom` / `OsRng`).
-   - Full ECDSA P-256 device attestation verification of the Claim chain (`model_cert -> pk_d -> ([0xC0, 0x01] \|\| h_f \|\| pk_f)`). *(Unlike draft C patches that omit Claim signature validation, every `open()` verifies X.509 DER structure, P-256 SPKI OIDs (`id-ecPublicKey` / `secp256r1`), `s_m`, `s_d`, and TOFU-pinned Model Cert + per-device `pk_d` SHA-256 fingerprints, plus optional fail-closed issuing CA verification via `--trusted-ca-dir` or `CB2000_TOD_TRUSTED_CA_DIR`.)*
+   - Full ECDSA P-256 device attestation verification of the Claim chain (`model_cert -> pk_d -> ([0xC0, 0x01] \|\| h_f \|\| pk_f)`). *(Unlike draft C patches that omit Claim signature validation, every `open()` verifies X.509 DER structure, P-256 SPKI OIDs (`id-ecPublicKey` / `secp256r1`), `s_m`, `s_d`, and fail-closed TOFU-pinned Model Cert + per-device `pk_d` SHA-256 fingerprints, plus optional fail-closed issuing CA verification via `--trusted-ca-dir` or `CB2000_TOD_TRUSTED_CA_DIR`.)*
    - Fresh 32-byte CSPRNG challenge nonce on every authentication and **constant-time HMAC-SHA256 verification** (`subtle::ConstantTimeEq`) of every `AuthorizedIdentity` response.
    - Automatic memory wiping (`zeroize::ZeroizeOnDrop`) of all session keys and secrets.
 2. **Dual-Boot Partition Isolation**:
-   - Uses Protocol V2 multi-host partitioning with a domain-separated Linux host UUID so Linux and Windows Hello enrollments coexist cleanly on V2 sensors without colliding.
+   - Uses Protocol V2 multi-host partitioning with a domain-separated Linux host UUID (plus pinned Protocol V2→V1 downgrade protection) so Linux and Windows Hello enrollments coexist cleanly on V2 sensors without colliding.
 3. **Strict User-to-Template Binding & Hardening**:
-   - In `cb2000-fprintd`, matched 32-byte `enrollment_id`s are bound to exact Linux usernames in `/var/lib/cb2000-fprintd/enrollments.json` (`0700`/`0600`, atomic writes, symlink refusal), protected with Polkit ACLs, per-user exponential lockout after 5 consecutive failures, and a hardened `systemd` sandbox.
+   - In `cb2000-fprintd`, matched 32-byte `enrollment_id`s are bound to exact Linux usernames in `/var/lib/cb2000-fprintd/enrollments.json` (`0700`/`0600`, atomic writes, symlink refusal), protected with Polkit ACLs, idle claim timeout / root preemption, per-user exponential lockout after 5 consecutive failures, and a hardened `systemd` sandbox.
 
 ## Build & Test
 
